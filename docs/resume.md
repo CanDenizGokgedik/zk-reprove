@@ -168,5 +168,5 @@ cargo run --release -p reprove-halo2 --example resume_cost merkle 14 16 18
   tutar; çıkan proof doğrulanmaz. Böyle bir durumda checkpoint silinip iş baştan başlatılmalı.
 - snark-stream'in `SS_OOC_REPLACE` quotient yolu kullanılırsa quotient parçaları saklanmaz ve ara değerler diske
   şifresiz yazılır. ReProve bu yolu açmaz.
-- Quotient dosyaları toplam `d * n * 32` byte tutar: Merkle devresinde k = 20 için yaklaşık 168 MB. Seed ele geçerse dosya da okunur.
-- Seed saklama ve taşıma çağıranın sorumluluğunda.
+- Quotient dosyaları toplam `d * n * 32` byte tutar: Merkle devresinde k = 20 için yaklaşık 168 MB. Seed'i ele
+  geçiren ve witness'ı tahmin edebilen biri dosyayı da açabilir ([seed.md](seed.md)).

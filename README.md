@@ -60,6 +60,7 @@ Savings before the quotient are limited, because only the commitments are skippe
 - [x] Resume with the SRS streamed from disk, and across in-memory and streaming modes
 - [x] Same proof on x86-64 and ARM64, checked in CI on two small circuits
 - [x] Resume on the other architecture, from every save, in both directions (checked in CI)
+- [x] Seed files: creation, access checks, passphrase-protected copies ([docs/seed.md](docs/seed.md))
 - [ ] TLA+ model of the checkpoint state machine
 - [x] Time and memory measurements up to k = 20 ([docs/memory.md](docs/memory.md))
 - [x] Less memory: the proving key's extended cosets are computed on demand (peak for a Merkle batch
@@ -72,8 +73,9 @@ cargo test --release
 cargo test --release -p reprove-halo2 --features audit   # no mask is used twice
 cargo run --release -p reprove-halo2 --example determinism
 
-# Kill this at any point and run it again to resume.
-cargo run --release -p reprove-halo2 --bin resume -- 16 8 /tmp/job.ckpt
+# Kill the second command at any point and run it again to resume.
+cargo run --release -p reprove-seed -- new /tmp/job.seed
+cargo run --release -p reprove-halo2 --bin resume -- --seed /tmp/job.seed 16 8 /tmp/job.ckpt
 ```
 
 ## Layout
@@ -82,6 +84,7 @@ cargo run --release -p reprove-halo2 --bin resume -- 16 8 /tmp/job.ckpt
 |---|---|
 | `crates/reprove-rand` | Job key and position-indexed randomness |
 | `crates/reprove-checkpoint` | Checkpoint format, encrypted cache and atomic writes |
+| `crates/reprove-seed` | Seed files and the `reprove-seed` command |
 | `crates/reprove-halo2` | Resumable MSM engine, test and Merkle circuits, experiments |
 | `halo2` | PSE halo2 with snark-stream's streaming changes, plus the patch below |
 | `halo2-stream` | Streaming support from snark-stream |

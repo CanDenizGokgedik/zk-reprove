@@ -227,6 +227,12 @@ impl<C: Workload> ProvingJob<C> {
         }
     }
 
+    /// Replaces the seed, for example by one from a seed file.
+    pub fn with_seed(mut self, seed: Seed) -> Self {
+        self.seed = seed;
+        self
+    }
+
     /// Moves the SRS out of memory: writes it to files in `dir` and from then on reads it in
     /// blocks of `block` points for each commitment. The proof stays the same, and checkpoints
     /// work across both modes. The files must stay in place while the job is in use.
