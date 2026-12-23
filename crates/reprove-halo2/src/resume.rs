@@ -5,9 +5,10 @@
 //! job. So the engine records each result, and on resume returns it instead of computing
 //! it again. The prover rebuilds everything else (witness, blinding, transcript).
 //!
-//! The quotient polynomial is the costliest step left, so it is kept too, encrypted because
-//! it derives from the witness. It is a function of the job and of the polynomials committed
-//! before it; the file is bound to both, so a value from any other state does not open.
+//! The quotient polynomial is the costliest step left. The prover evaluates it in independent
+//! parts, and each is kept in its own file, encrypted because it derives from the witness. A
+//! part is a function of the job, its number and the polynomials committed before it; the file
+//! is bound to all three, so a value from any other state does not open.
 //!
 //! The streaming SRS mode bypasses the engine, so it is not covered.
 
@@ -20,8 +21,21 @@ use halo2curves::{
 };
 use rayon::prelude::*;
 use reprove_checkpoint::{Checkpoint, Entry, Sealed, Unsealed};
-use std::{io, sync::Mutex};
+use std::{
+    io,
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
 use zeroize::Zeroizing;
+
+/// What has just become durable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Saved {
+    /// The checkpoint now holds this many commitments.
+    Commitments(usize),
+    /// This part of the quotient is on disk.
+    QuotientPart(usize),
+}
 
 #[derive(Default)]
 pub struct Stats {
@@ -29,9 +43,10 @@ pub struct Stats {
     pub computed: usize,
     /// First failed save. Saving stops there; proving goes on.
     pub save_error: Option<io::Error>,
-    /// The quotient came from the cache.
-    pub quotient_reused: bool,
-    /// Failure to write the quotient cache. Costs only time on a later resume.
+    /// Quotient parts read from disk, and computed in this run.
+    pub quotient_reused: usize,
+    pub quotient_computed: usize,
+    /// First failure to write a quotient part. Costs only time on a later resume.
     pub cache_error: Option<io::Error>,
 }
 
@@ -48,22 +63,25 @@ struct State<F> {
 pub struct ResumableMsm<M, F> {
     inner: M,
     tag_key: [u8; 32],
-    quotient: Sealed,
+    quotient_path: PathBuf,
+    quotient_key: [u8; 32],
     state: Mutex<State<F>>,
 }
 
-impl<M, F: FnMut(usize)> ResumableMsm<M, F> {
+impl<M, F: FnMut(Saved)> ResumableMsm<M, F> {
     pub fn new(
         inner: M,
         checkpoint: Checkpoint,
-        quotient: Sealed,
+        quotient_path: PathBuf,
+        quotient_key: [u8; 32],
         tag_key: [u8; 32],
         on_save: F,
     ) -> Self {
         Self {
             inner,
             tag_key,
-            quotient,
+            quotient_path,
+            quotient_key,
             state: Mutex::new(State {
                 checkpoint,
                 calls: 0,
@@ -93,7 +111,7 @@ impl<C, M, F> MsmAccel<C> for &ResumableMsm<M, F>
 where
     C: CurveAffine + GroupEncoding,
     M: MsmAccel<C>,
-    F: FnMut(usize),
+    F: FnMut(Saved),
 {
     fn msm(&self, coeffs: &[C::Scalar], base: &[C]) -> C::Curve {
         let call = {
@@ -133,25 +151,34 @@ where
                 commitment: result.to_affine().to_bytes().as_ref().to_vec(),
             });
             match state.checkpoint.save() {
-                Ok(()) => (state.on_save)(call + 1),
+                Ok(()) => (state.on_save)(Saved::Commitments(call + 1)),
                 Err(e) => state.stats.save_error = Some(e),
             }
         }
         result
     }
 
-    fn cached(&self, compute: &mut dyn FnMut() -> Vec<C::Scalar>) -> Vec<C::Scalar> {
-        let history = self.state.lock().unwrap().history.finalize();
-        let context = history.as_bytes().try_into().expect("32-byte hash");
-        if let Unsealed::Value(bytes) = self.quotient.load(&context) {
+    fn cached(&self, part: usize, compute: &mut dyn FnMut() -> Vec<C::Scalar>) -> Vec<C::Scalar> {
+        let mut context = self.state.lock().unwrap().history.clone();
+        context.update(&(part as u64).to_le_bytes());
+        let context = context.finalize().as_bytes().try_into().expect("32 bytes");
+        let file = Sealed::new(&part_path(&self.quotient_path, part), self.quotient_key);
+
+        if let Unsealed::Value(bytes) = file.load(&context) {
             if let Some(values) = decode(&bytes) {
-                self.state.lock().unwrap().stats.quotient_reused = true;
+                self.state.lock().unwrap().stats.quotient_reused += 1;
                 return values;
             }
         }
         let values = compute();
-        if let Err(e) = self.quotient.store(&context, &encode(&values)) {
-            self.state.lock().unwrap().stats.cache_error = Some(e);
+        let stored = file.store(&context, &encode(&values));
+        let mut state = self.state.lock().unwrap();
+        state.stats.quotient_computed += 1;
+        match stored {
+            Ok(()) => (state.on_save)(Saved::QuotientPart(part)),
+            Err(e) => {
+                state.stats.cache_error.get_or_insert(e);
+            }
         }
         values
     }
@@ -190,6 +217,13 @@ where
     }
 }
 
+/// File of one quotient part, given the common prefix.
+pub fn part_path(prefix: &Path, part: usize) -> PathBuf {
+    let mut name = prefix.as_os_str().to_owned();
+    name.push(part.to_string());
+    name.into()
+}
+
 fn encode<S: PrimeField>(values: &[S]) -> Zeroizing<Vec<u8>> {
     let size = S::Repr::default().as_ref().len();
     let mut bytes = Zeroizing::new(vec![0; size * values.len()]);
@@ -217,6 +251,7 @@ mod tests {
     use halo2_middleware::zal::impls::H2cEngine;
     use halo2curves::bn256::{Fr, G1Affine, G1};
     use reprove_checkpoint::Keys;
+    use std::fs;
 
     /// An authentic file whose content no longer matches what the prover commits to.
     #[test]
@@ -230,8 +265,15 @@ mod tests {
             };
             let (checkpoint, rejection) = Checkpoint::open(&path, keys).unwrap();
             assert!(rejection.is_none());
-            let cache = Sealed::new(&dir.path().join("cache"), [4; 32]);
-            let engine = ResumableMsm::new(H2cEngine::new(), checkpoint, cache, [3; 32], |_| {});
+            let parts = dir.path().join("part");
+            let engine = ResumableMsm::new(
+                H2cEngine::new(),
+                checkpoint,
+                parts,
+                [4; 32],
+                [3; 32],
+                |_| {},
+            );
             let base = [G1Affine::generator()];
             let points = scalars.map(|s| (&engine).msm(&[Fr::from(s)], &base));
             assert_eq!(points, scalars.map(|s| G1::generator() * Fr::from(s)));
@@ -247,22 +289,32 @@ mod tests {
     #[test]
     fn quotient_is_bound_to_the_commitments_before_it() {
         let dir = tempfile::tempdir().unwrap();
-        let run = |scalar: u64, value: u64| {
+        let run = |scalar: u64, part: usize, value: u64| {
             let keys = Keys {
                 job_id: [1; 32],
                 mac: [2; 32],
             };
             let (checkpoint, _) = Checkpoint::open(&dir.path().join("job.ckpt"), keys).unwrap();
-            let cache = Sealed::new(&dir.path().join("cache"), [4; 32]);
-            let engine = ResumableMsm::new(H2cEngine::new(), checkpoint, cache, [3; 32], |_| {});
+            let parts = dir.path().join("part");
+            let engine = ResumableMsm::new(
+                H2cEngine::new(),
+                checkpoint,
+                parts,
+                [4; 32],
+                [3; 32],
+                |_| {},
+            );
             (&engine).msm(&[Fr::from(scalar)], &[G1Affine::generator()]);
             let compute = &mut || vec![Fr::from(value), -Fr::from(value)];
-            let got = MsmAccel::<G1Affine>::cached(&&engine, compute);
+            let got = MsmAccel::<G1Affine>::cached(&&engine, part, compute);
             assert_eq!(got[1], -got[0]);
             (got[0], engine.into_stats().quotient_reused)
         };
-        assert_eq!(run(5, 100), (Fr::from(100), false));
-        assert_eq!(run(5, 200), (Fr::from(100), true));
-        assert_eq!(run(6, 300), (Fr::from(300), false));
+        assert_eq!(run(5, 0, 100), (Fr::from(100), 0));
+        assert_eq!(run(5, 0, 200), (Fr::from(100), 1));
+        // One part's file does not pass for another's.
+        fs::copy(dir.path().join("part0"), dir.path().join("part1")).unwrap();
+        assert_eq!(run(5, 1, 250), (Fr::from(250), 0));
+        assert_eq!(run(6, 0, 300), (Fr::from(300), 0));
     }
 }

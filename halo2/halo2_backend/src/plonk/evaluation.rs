@@ -17,6 +17,8 @@ use halo2_middleware::circuit::Any;
 use halo2_middleware::poly::Rotation;
 
 use super::shuffle;
+use crate::multicore::{IntoParallelRefIterator, ParallelIterator};
+use std::borrow::Cow;
 
 /// Return the index in the polynomial of size `isize` after rotation `rot`.
 fn get_rotation_idx(idx: usize, rot: i32, rot_scale: i32, isize: i32) -> usize {
@@ -72,7 +74,12 @@ impl ReprCoset {
 
     /// The window `[start - halo, start - halo + wl)` (mod `size`), wrapping at the
     /// boundary — exactly the range the in-RAM `win` closure builds.
-    fn window<F: PrimeField>(&self, start: usize, halo: usize, wl: usize) -> std::io::Result<Vec<F>> {
+    fn window<F: PrimeField>(
+        &self,
+        start: usize,
+        halo: usize,
+        wl: usize,
+    ) -> std::io::Result<Vec<F>> {
         use std::os::unix::fs::FileExt;
         let mut out = Vec::with_capacity(wl);
         let mut cur = (start as i64 - halo as i64).rem_euclid(self.size as i64) as usize;
@@ -426,7 +433,11 @@ impl<C: CurveAffine> Evaluator<C> {
         let has_shuffle = shuffles.iter().any(|s| !s.is_empty());
         let has_lookup = lookups.iter().any(|l| !l.is_empty());
         let blinding_factors = pk.vk.cs.blinding_factors();
-        let perm_rot = if has_perm { (blinding_factors + 1).max(1) } else { 0 };
+        let perm_rot = if has_perm {
+            (blinding_factors + 1).max(1)
+        } else {
+            0
+        };
         let shuffle_rot = if has_shuffle {
             self.shuffles
                 .iter()
@@ -465,11 +476,19 @@ impl<C: CurveAffine> Evaluator<C> {
 
         let advice: Vec<Vec<Polynomial<C::ScalarExt, ExtendedLagrangeCoeff>>> = advice_polys
             .iter()
-            .map(|aps| aps.iter().map(|p| domain.coeff_to_extended(p.clone())).collect())
+            .map(|aps| {
+                aps.iter()
+                    .map(|p| domain.coeff_to_extended(p.clone()))
+                    .collect()
+            })
             .collect();
         let instance: Vec<Vec<Polynomial<C::ScalarExt, ExtendedLagrangeCoeff>>> = instance_polys
             .iter()
-            .map(|ips| ips.iter().map(|p| domain.coeff_to_extended(p.clone())).collect())
+            .map(|ips| {
+                ips.iter()
+                    .map(|p| domain.coeff_to_extended(p.clone()))
+                    .collect()
+            })
             .collect();
 
         // Window `[s - halo, s + wl - halo)` (mod size) of one coset.
@@ -559,8 +578,12 @@ impl<C: CurveAffine> Evaluator<C> {
                     let l_last_w = win(l_last, s, wl);
                     let l_active_w = win(l_active_row, s, wl);
                     let ppc_w: Vec<_> = ppc.iter().map(|c| win(c, s, wl)).collect();
-                    let perm_cosets_w: Vec<_> =
-                        pk.permutation.cosets.iter().map(|c| win(c, s, wl)).collect();
+                    let perm_cosets_w: Vec<_> = pk
+                        .permutation
+                        .cosets
+                        .iter()
+                        .map(|c| win(c, s, wl))
+                        .collect();
                     let first = ppc_w.first().unwrap();
                     let last = ppc_w.last().unwrap();
 
@@ -574,8 +597,7 @@ impl<C: CurveAffine> Evaluator<C> {
                         let mut value = values[s + i];
 
                         value = value * y + ((one - first[idx]) * l0_w[idx]);
-                        value = value * y
-                            + ((last[idx] * last[idx] - last[idx]) * l_last_w[idx]);
+                        value = value * y + ((last[idx] * last[idx] - last[idx]) * l_last_w[idx]);
                         for set_idx in 1..sets.len() {
                             value = value * y
                                 + ((ppc_w[set_idx][idx] - ppc_w[set_idx - 1][r_last]) * l0_w[idx]);
@@ -651,15 +673,13 @@ impl<C: CurveAffine> Evaluator<C> {
                         // l_0(X) * (1 - z(X)) = 0
                         value = value * y + ((one - prod_w[idx]) * l0_w[idx]);
                         // l_last(X) * (z(X)^2 - z(X)) = 0
-                        value = value * y
-                            + ((prod_w[idx] * prod_w[idx] - prod_w[idx]) * l_last_w[idx]);
+                        value =
+                            value * y + ((prod_w[idx] * prod_w[idx] - prod_w[idx]) * l_last_w[idx]);
                         // (1 - (l_last + l_blind)) * (
                         //   z(wX)(a'+beta)(s'+gamma) - z(X)(input)(table)
                         // ) = 0
                         value = value * y
-                            + ((prod_w[r_next]
-                                * (pin_w[idx] + beta)
-                                * (ptab_w[idx] + gamma)
+                            + ((prod_w[r_next] * (pin_w[idx] + beta) * (ptab_w[idx] + gamma)
                                 - prod_w[idx] * table_value)
                                 * l_active_w[idx]);
                         // l_0(X) * (a'(X) - s'(X)) = 0
@@ -718,8 +738,8 @@ impl<C: CurveAffine> Evaluator<C> {
                         let r_next = get_rotation_idx(idx, 1, rot_scale, wl as i32);
                         let mut value = values[s + i];
                         value = value * y + ((one - prod_w[idx]) * l0_w[idx]);
-                        value = value * y
-                            + ((prod_w[idx] * prod_w[idx] - prod_w[idx]) * l_last_w[idx]);
+                        value =
+                            value * y + ((prod_w[idx] * prod_w[idx] - prod_w[idx]) * l_last_w[idx]);
                         value = value * y
                             + l_active_w[idx]
                                 * (prod_w[r_next] * shuffle_value - prod_w[idx] * input_value);
@@ -775,7 +795,11 @@ impl<C: CurveAffine> Evaluator<C> {
         let has_shuffle = shuffles.iter().any(|s| !s.is_empty());
         let has_lookup = lookups.iter().any(|l| !l.is_empty());
         let blinding_factors = pk.vk.cs.blinding_factors();
-        let perm_rot = if has_perm { (blinding_factors + 1).max(1) } else { 0 };
+        let perm_rot = if has_perm {
+            (blinding_factors + 1).max(1)
+        } else {
+            0
+        };
         let shuffle_rot = if has_shuffle {
             self.shuffles
                 .iter()
@@ -890,7 +914,10 @@ impl<C: CurveAffine> Evaluator<C> {
                 .enumerate()
                 .map(|(n, sh)| {
                     let path = dir.join(format!("ss_h_shp_{ii}_{n}.bin"));
-                    ReprCoset::create(&path, &domain.coeff_to_extended(sh.product_poly.clone()).values)
+                    ReprCoset::create(
+                        &path,
+                        &domain.coeff_to_extended(sh.product_poly.clone()).values,
+                    )
                 })
                 .collect::<std::io::Result<_>>()?;
             #[allow(clippy::type_complexity)]
@@ -902,9 +929,22 @@ impl<C: CurveAffine> Evaluator<C> {
                     let pin = dir.join(format!("ss_h_lki_{ii}_{n}.bin"));
                     let pta = dir.join(format!("ss_h_lkt_{ii}_{n}.bin"));
                     Ok((
-                        ReprCoset::create(&pr, &domain.coeff_to_extended(lk.product_poly.clone()).values)?,
-                        ReprCoset::create(&pin, &domain.coeff_to_extended(lk.permuted_input_poly.clone()).values)?,
-                        ReprCoset::create(&pta, &domain.coeff_to_extended(lk.permuted_table_poly.clone()).values)?,
+                        ReprCoset::create(
+                            &pr,
+                            &domain.coeff_to_extended(lk.product_poly.clone()).values,
+                        )?,
+                        ReprCoset::create(
+                            &pin,
+                            &domain
+                                .coeff_to_extended(lk.permuted_input_poly.clone())
+                                .values,
+                        )?,
+                        ReprCoset::create(
+                            &pta,
+                            &domain
+                                .coeff_to_extended(lk.permuted_table_poly.clone())
+                                .values,
+                        )?,
                     ))
                 })
                 .collect::<std::io::Result<_>>()?;
@@ -916,7 +956,9 @@ impl<C: CurveAffine> Evaluator<C> {
                     let path = dir.join(format!("ss_h_ppc_{ii}_{n}.bin"));
                     ReprCoset::create(
                         &path,
-                        &domain.coeff_to_extended(set.permutation_product_poly.clone()).values,
+                        &domain
+                            .coeff_to_extended(set.permutation_product_poly.clone())
+                            .values,
                     )
                 })
                 .collect::<std::io::Result<_>>()?;
@@ -932,10 +974,14 @@ impl<C: CurveAffine> Evaluator<C> {
                 let mut tv = vec![C::ScalarExt::ZERO; len];
 
                 let fixed_w: Vec<_> = fixed.iter().map(|c| win(c, s, wl)).collect();
-                let advice_w: Vec<_> =
-                    advice_d.iter().map(|c| dwin(c, s, wl)).collect::<std::io::Result<_>>()?;
-                let instance_w: Vec<_> =
-                    instance_d.iter().map(|c| dwin(c, s, wl)).collect::<std::io::Result<_>>()?;
+                let advice_w: Vec<_> = advice_d
+                    .iter()
+                    .map(|c| dwin(c, s, wl))
+                    .collect::<std::io::Result<_>>()?;
+                let instance_w: Vec<_> = instance_d
+                    .iter()
+                    .map(|c| dwin(c, s, wl))
+                    .collect::<std::io::Result<_>>()?;
 
                 // Custom gates.
                 let mut eval_data = self.custom_gates.instance();
@@ -963,10 +1009,16 @@ impl<C: CurveAffine> Evaluator<C> {
                     let l0_w = win(l0, s, wl);
                     let l_last_w = win(l_last, s, wl);
                     let l_active_w = win(l_active_row, s, wl);
-                    let ppc_w: Vec<_> =
-                        ppc_d.iter().map(|c| dwin(c, s, wl)).collect::<std::io::Result<_>>()?;
-                    let perm_cosets_w: Vec<_> =
-                        pk.permutation.cosets.iter().map(|c| win(c, s, wl)).collect();
+                    let ppc_w: Vec<_> = ppc_d
+                        .iter()
+                        .map(|c| dwin(c, s, wl))
+                        .collect::<std::io::Result<_>>()?;
+                    let perm_cosets_w: Vec<_> = pk
+                        .permutation
+                        .cosets
+                        .iter()
+                        .map(|c| win(c, s, wl))
+                        .collect();
                     let first = ppc_w.first().unwrap();
                     let last = ppc_w.last().unwrap();
 
@@ -1048,8 +1100,8 @@ impl<C: CurveAffine> Evaluator<C> {
                         let a_minus_s = pin_w[idx] - ptab_w[idx];
                         let mut value = tv[i];
                         value = value * y + ((one - prod_w[idx]) * l0_w[idx]);
-                        value = value * y
-                            + ((prod_w[idx] * prod_w[idx] - prod_w[idx]) * l_last_w[idx]);
+                        value =
+                            value * y + ((prod_w[idx] * prod_w[idx] - prod_w[idx]) * l_last_w[idx]);
                         value = value * y
                             + ((prod_w[r_next] * (pin_w[idx] + beta) * (ptab_w[idx] + gamma)
                                 - prod_w[idx] * table_value)
@@ -1106,8 +1158,8 @@ impl<C: CurveAffine> Evaluator<C> {
                         let r_next = get_rotation_idx(idx, 1, rot_scale, wl as i32);
                         let mut value = tv[i];
                         value = value * y + ((one - prod_w[idx]) * l0_w[idx]);
-                        value = value * y
-                            + ((prod_w[idx] * prod_w[idx] - prod_w[idx]) * l_last_w[idx]);
+                        value =
+                            value * y + ((prod_w[idx] * prod_w[idx] - prod_w[idx]) * l_last_w[idx]);
                         value = value * y
                             + l_active_w[idx]
                                 * (prod_w[r_next] * shuffle_value - prod_w[idx] * input_value);
@@ -1177,39 +1229,143 @@ impl<C: CurveAffine> Evaluator<C> {
         shuffles: &[Vec<shuffle::prover::Committed<C>>],
         permutations: &[permutation::prover::Committed<C>],
     ) -> Polynomial<C::ScalarExt, ExtendedLagrangeCoeff> {
+        self.evaluate_h_on(
+            None,
+            pk,
+            advice_polys,
+            instance_polys,
+            challenges,
+            y,
+            beta,
+            gamma,
+            theta,
+            lookups,
+            shuffles,
+            permutations,
+        )
+    }
+
+    /// The rows of [`Self::evaluate_h`] in one coset of the extended domain (see
+    /// [`EvaluationDomain::num_parts`](crate::poly::EvaluationDomain::num_parts)),
+    /// computed independently of the others.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::plonk) fn evaluate_h_part(
+        &self,
+        part: usize,
+        pk: &ProvingKey<C>,
+        advice_polys: &[&[Polynomial<C::ScalarExt, Coeff>]],
+        instance_polys: &[&[Polynomial<C::ScalarExt, Coeff>]],
+        challenges: &[C::ScalarExt],
+        y: C::ScalarExt,
+        beta: C::ScalarExt,
+        gamma: C::ScalarExt,
+        theta: C::ScalarExt,
+        lookups: &[Vec<lookup::prover::Committed<C>>],
+        shuffles: &[Vec<shuffle::prover::Committed<C>>],
+        permutations: &[permutation::prover::Committed<C>],
+    ) -> Vec<C::ScalarExt> {
+        self.evaluate_h_on(
+            Some(part),
+            pk,
+            advice_polys,
+            instance_polys,
+            challenges,
+            y,
+            beta,
+            gamma,
+            theta,
+            lookups,
+            shuffles,
+            permutations,
+        )
+        .values
+    }
+
+    /// Evaluates h over the whole extended domain, or over one coset of it.
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_h_on(
+        &self,
+        part: Option<usize>,
+        pk: &ProvingKey<C>,
+        advice_polys: &[&[Polynomial<C::ScalarExt, Coeff>]],
+        instance_polys: &[&[Polynomial<C::ScalarExt, Coeff>]],
+        challenges: &[C::ScalarExt],
+        y: C::ScalarExt,
+        beta: C::ScalarExt,
+        gamma: C::ScalarExt,
+        theta: C::ScalarExt,
+        lookups: &[Vec<lookup::prover::Committed<C>>],
+        shuffles: &[Vec<shuffle::prover::Committed<C>>],
+        permutations: &[permutation::prover::Committed<C>],
+    ) -> Polynomial<C::ScalarExt, ExtendedLagrangeCoeff> {
         let domain = &pk.vk.domain;
-        let size = domain.extended_len();
-        let rot_scale = 1 << (domain.extended_k() - domain.k());
-        let fixed = &pk.fixed_cosets[..];
-        let extended_omega = domain.get_extended_omega();
-        let isize = size as i32;
         let one = C::ScalarExt::ONE;
-        let l0 = &pk.l0;
-        let l_last = &pk.l_last;
-        let l_active_row = &pk.l_active_row;
+
+        // The points to evaluate at: `offset * step^row`, `rot_scale` rows per rotation.
+        let extended_omega = domain.get_extended_omega();
+        let (size, rot_scale, offset, step) = match part {
+            None => (
+                domain.extended_len(),
+                domain.num_parts() as i32,
+                one,
+                extended_omega,
+            ),
+            Some(part) => (
+                1 << domain.k(),
+                1,
+                extended_omega.pow_vartime([part as u64]),
+                domain.get_omega(),
+            ),
+        };
+        let isize = size as i32;
+
+        // Restrict what the proving key holds over the extended domain to those points.
+        type Extended<F> = Polynomial<F, ExtendedLagrangeCoeff>;
+        let restrict = |poly: &Extended<C::ScalarExt>, part: usize| Polynomial {
+            values: poly[part..]
+                .iter()
+                .step_by(domain.num_parts())
+                .copied()
+                .collect(),
+            _marker: std::marker::PhantomData,
+        };
+        let restrict_one = |poly| match part {
+            None => Cow::Borrowed(poly),
+            Some(part) => Cow::Owned(restrict(poly, part)),
+        };
+        let restrict_all = |polys| match part {
+            None => Cow::Borrowed(polys),
+            Some(part) => {
+                let polys: &[Extended<C::ScalarExt>] = polys;
+                Cow::Owned(polys.par_iter().map(|poly| restrict(poly, part)).collect())
+            }
+        };
+        let fixed = &*restrict_all(&pk.fixed_cosets[..]);
+        let permutation_cosets = &*restrict_all(&pk.permutation.cosets[..]);
+        let l0 = &*restrict_one(&pk.l0);
+        let l_last = &*restrict_one(&pk.l_last);
+        let l_active_row = &*restrict_one(&pk.l_active_row);
+        let to_points = |poly: &Polynomial<C::ScalarExt, Coeff>| match part {
+            None => domain.coeff_to_extended(poly.clone()),
+            Some(part) => domain.coeff_to_part(poly.clone(), part),
+        };
+
         let p = &pk.vk.cs.permutation;
 
         // Calculate the advice and instance cosets
         let advice: Vec<Vec<Polynomial<C::Scalar, ExtendedLagrangeCoeff>>> = advice_polys
             .iter()
-            .map(|advice_polys| {
-                advice_polys
-                    .iter()
-                    .map(|poly| domain.coeff_to_extended(poly.clone()))
-                    .collect()
-            })
+            .map(|advice_polys| advice_polys.iter().map(to_points).collect())
             .collect();
         let instance: Vec<Vec<Polynomial<C::Scalar, ExtendedLagrangeCoeff>>> = instance_polys
             .iter()
-            .map(|instance_polys| {
-                instance_polys
-                    .iter()
-                    .map(|poly| domain.coeff_to_extended(poly.clone()))
-                    .collect()
-            })
+            .map(|instance_polys| instance_polys.iter().map(to_points).collect())
             .collect();
 
-        let mut values = domain.empty_extended();
+        let mut values = Polynomial {
+            values: vec![C::ScalarExt::ZERO; size],
+            _marker: std::marker::PhantomData,
+        };
 
         if std::env::var("SS_RSS_TRACE").is_ok() {
             eprintln!(
@@ -1268,7 +1424,7 @@ impl<C: CurveAffine> Evaluator<C> {
                     Polynomial<C::ScalarExt, ExtendedLagrangeCoeff>,
                 > = sets
                     .iter()
-                    .map(|set| domain.coeff_to_extended(set.permutation_product_poly.clone()))
+                    .map(|set| to_points(&set.permutation_product_poly))
                     .collect();
 
                 let first_set_permutation_product_coset =
@@ -1277,7 +1433,7 @@ impl<C: CurveAffine> Evaluator<C> {
 
                 // Permutation constraints
                 parallelize(&mut values, |values, start| {
-                    let mut beta_term = extended_omega.pow_vartime([start as u64, 0, 0, 0]);
+                    let mut beta_term = offset * step.pow_vartime([start as u64, 0, 0, 0]);
                     for (i, value) in values.iter_mut().enumerate() {
                         let idx = start + i;
                         let r_next = get_rotation_idx(idx, 1, rot_scale, isize);
@@ -1314,7 +1470,7 @@ impl<C: CurveAffine> Evaluator<C> {
                             permutation_product_cosets
                                 .iter()
                                 .zip(p.columns.chunks(chunk_len))
-                                .zip(pk.permutation.cosets.chunks(chunk_len))
+                                .zip(permutation_cosets.chunks(chunk_len))
                         {
                             let mut left = permutation_product_coset[r_next];
                             for (values, permutation) in columns
@@ -1341,7 +1497,7 @@ impl<C: CurveAffine> Evaluator<C> {
 
                             *value = *value * y + ((left - right) * l_active_row[idx]);
                         }
-                        beta_term *= &extended_omega;
+                        beta_term *= &step;
                     }
                 });
             }
@@ -1351,15 +1507,9 @@ impl<C: CurveAffine> Evaluator<C> {
                 // Polynomials required for this lookup.
                 // Calculated here so these only have to be kept in memory for the short time
                 // they are actually needed.
-                let product_coset = pk.vk.domain.coeff_to_extended(lookup.product_poly.clone());
-                let permuted_input_coset = pk
-                    .vk
-                    .domain
-                    .coeff_to_extended(lookup.permuted_input_poly.clone());
-                let permuted_table_coset = pk
-                    .vk
-                    .domain
-                    .coeff_to_extended(lookup.permuted_table_poly.clone());
+                let product_coset = to_points(&lookup.product_poly);
+                let permuted_input_coset = to_points(&lookup.permuted_input_poly);
+                let permuted_table_coset = to_points(&lookup.permuted_table_poly);
 
                 // Lookup constraints
                 parallelize(&mut values, |values, start| {
@@ -1423,7 +1573,7 @@ impl<C: CurveAffine> Evaluator<C> {
 
             // Shuffle constraints
             for (n, shuffle) in shuffles.iter().enumerate() {
-                let product_coset = pk.vk.domain.coeff_to_extended(shuffle.product_poly.clone());
+                let product_coset = to_points(&shuffle.product_poly);
 
                 // Shuffle constraints
                 parallelize(&mut values, |values, start| {

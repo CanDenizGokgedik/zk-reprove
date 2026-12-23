@@ -1,6 +1,9 @@
 use reprove_checkpoint::Rejection;
-use reprove_halo2::{proof_hash, Job};
+use reprove_halo2::{
+    merkle::MIN_K, proof_hash, resume::Saved, Job, MerkleJob, ProvingJob, Workload,
+};
 use std::{
+    ffi::OsString,
     fs,
     path::Path,
     process::{Command, Stdio},
@@ -11,38 +14,85 @@ use std::{
 const K: u32 = 8;
 const SEED: [u8; 32] = [42; 32];
 
-/// Proves once, returning the checkpoint as it was after each commitment.
-fn snapshots(job: &Job, dir: &Path) -> (Vec<u8>, Vec<Vec<u8>>) {
-    let path = dir.join("full.ckpt");
-    let mut files = Vec::new();
-    let run = job
-        .prove_resumable(1, &path, |_| files.push(fs::read(&path).unwrap()))
-        .unwrap();
-    assert!(run.save_error.is_none());
-    assert_eq!((run.reused, run.computed), (0, files.len()));
-    (run.proof, files)
+type Files = Vec<(OsString, Vec<u8>)>;
+
+fn read_dir(dir: &Path) -> Files {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap())
+        .map(|e| (e.file_name(), fs::read(e.path()).unwrap()))
+        .collect()
 }
 
-/// E1 + E2: interrupt after any commitment, resume with another thread count.
-#[test]
-fn resume_after_every_commitment_gives_the_reference_proof() {
+/// Proves once, returning everything on disk as it was after each save.
+fn snapshots<C: Workload>(job: &ProvingJob<C>) -> (Vec<u8>, Vec<(Saved, Files)>) {
     let dir = tempfile::tempdir().unwrap();
-    let job = Job::new(K, SEED);
+    let path = dir.path().join("job.ckpt");
+    let mut all = Vec::new();
+    let run = job
+        .prove_resumable(1, &path, |saved| all.push((saved, read_dir(dir.path()))))
+        .unwrap();
+    assert!(run.save_error.is_none() && run.cache_error.is_none());
+    assert_eq!((run.reused, run.quotient_reused), (0, 0));
+    assert_eq!(run.quotient_computed, job.quotient_parts());
+    assert_eq!(all.len(), run.computed + run.quotient_computed);
+    (run.proof, all)
+}
+
+fn checkpoints(job: &Job) -> (Vec<u8>, Vec<Vec<u8>>) {
+    let (proof, all) = snapshots(job);
+    let is_checkpoint = |f: &&(OsString, Vec<u8>)| f.0 == "job.ckpt";
+    let files = all
+        .iter()
+        .filter(|(saved, _)| matches!(saved, Saved::Commitments(_)))
+        .map(|(_, files)| files.iter().find(is_checkpoint).unwrap().1.clone())
+        .collect();
+    (proof, files)
+}
+
+/// E1 + E2: interrupt after any save, resume with another thread count.
+fn resume_after_every_save<C: Workload>(job: ProvingJob<C>) {
     let reference = job.prove(3);
     assert!(job.verify(&reference));
-    let (proof, files) = snapshots(&job, dir.path());
+    let (proof, all) = snapshots(&job);
     assert!(proof == reference, "checkpointing changed the proof");
 
-    for (i, file) in files.iter().enumerate() {
-        let path = dir.path().join("resume.ckpt");
-        fs::write(&path, file).unwrap();
+    let (mut commitments, mut parts) = (0, 0);
+    let total = all.len() - job.quotient_parts();
+    for (i, (saved, files)) in all.iter().enumerate() {
+        match saved {
+            Saved::Commitments(n) => commitments = *n,
+            Saved::QuotientPart(part) => {
+                assert_eq!(*part, parts);
+                parts += 1;
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        for (name, bytes) in files {
+            fs::write(dir.path().join(name), bytes).unwrap();
+        }
         let run = job
-            .prove_resumable([2, 4, 8][i % 3], &path, |_| {})
+            .prove_resumable([2, 4, 8][i % 3], &dir.path().join("job.ckpt"), |_| {})
             .unwrap();
-        assert!(run.proof == reference, "after commitment {}", i + 1);
-        assert_eq!((run.reused, run.computed), (i + 1, files.len() - i - 1));
-        assert!(fs::read(&path).unwrap() == files[files.len() - 1]);
+        assert!(run.proof == reference, "after {saved:?}");
+        assert_eq!(
+            (run.reused, run.computed),
+            (commitments, total - commitments)
+        );
+        assert_eq!(run.quotient_reused, parts, "after {saved:?}");
+        assert_eq!(run.quotient_computed, job.quotient_parts() - parts);
     }
+    assert_eq!((commitments, parts), (total, job.quotient_parts()));
+}
+
+#[test]
+fn resume_after_every_save_gives_the_reference_proof() {
+    resume_after_every_save(Job::new(K, SEED));
+}
+
+#[test]
+fn resume_after_every_save_gives_the_reference_proof_for_merkle() {
+    resume_after_every_save(MerkleJob::new(MIN_K, SEED));
 }
 
 /// The quotient is reused once it exists, and damage to its file only costs time.
@@ -51,26 +101,31 @@ fn quotient_cache_is_reused_or_recomputed() {
     let dir = tempfile::tempdir().unwrap();
     let job = Job::new(K, SEED);
     let path = dir.path().join("job.ckpt");
-    let cache = job.quotient_path(&path);
+    let parts = job.quotient_parts();
+    let damaged = job.quotient_path(&path, 1);
     let reference = job.prove(1);
     let run = |reused| {
         let run = job.prove_resumable(4, &path, |_| {}).unwrap();
         assert!(run.proof == reference && run.cache_error.is_none());
         assert_eq!(run.quotient_reused, reused);
     };
-    run(false);
-    run(true);
+    run(0);
+    run(parts);
 
     // Without the checkpoint the commitments are recomputed; the quotient still fits.
     fs::remove_file(&path).unwrap();
-    run(true);
+    run(parts);
 
-    let mut bytes = fs::read(&cache).unwrap();
+    let mut bytes = fs::read(&damaged).unwrap();
     let mid = bytes.len() / 2;
     bytes[mid] ^= 1;
-    fs::write(&cache, bytes).unwrap();
-    run(false);
-    run(true);
+    fs::write(&damaged, bytes).unwrap();
+    run(parts - 1);
+    run(parts);
+
+    // Only the missing part is recomputed.
+    fs::remove_file(&damaged).unwrap();
+    run(parts - 1);
 
     job.discard_checkpoint(&path).unwrap();
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
@@ -84,8 +139,9 @@ fn quotient_cache_is_per_job() {
     let (a, b) = (Job::new(K, SEED), Job::new(K, [1; 32]));
     a.prove_resumable(2, &path, |_| {}).unwrap();
     let run = b.prove_resumable(2, &path, |_| {}).unwrap();
-    assert!(!run.quotient_reused && run.proof == b.prove(1));
-    assert!(a.prove_resumable(2, &path, |_| {}).unwrap().quotient_reused);
+    assert!(run.quotient_reused == 0 && run.proof == b.prove(1));
+    let run = a.prove_resumable(2, &path, |_| {}).unwrap();
+    assert_eq!(run.quotient_reused, a.quotient_parts());
 }
 
 /// E5: two runs continue from one checkpoint file at the same time.
@@ -93,7 +149,7 @@ fn quotient_cache_is_per_job() {
 fn concurrent_resumes_give_identical_proofs() {
     let dir = tempfile::tempdir().unwrap();
     let job = Job::new(K, SEED);
-    let (reference, files) = snapshots(&job, dir.path());
+    let (reference, files) = checkpoints(&job);
     let path = dir.path().join("shared.ckpt");
     fs::write(&path, &files[files.len() / 2]).unwrap();
     std::thread::scope(|s| {
@@ -113,10 +169,10 @@ fn concurrent_resumes_give_identical_proofs() {
 fn bad_checkpoints_restart_the_job() {
     let dir = tempfile::tempdir().unwrap();
     let job = Job::new(K, SEED);
-    let (reference, files) = snapshots(&job, dir.path());
+    let (reference, files) = checkpoints(&job);
     let good = files.last().unwrap();
-    let (_, other_seed) = snapshots(&Job::new(K, [1; 32]), dir.path());
-    let (_, other_circuit) = snapshots(&Job::new(K + 1, SEED), dir.path());
+    let (_, other_seed) = checkpoints(&Job::new(K, [1; 32]));
+    let (_, other_circuit) = checkpoints(&Job::new(K + 1, SEED));
     let mut flipped = good.clone();
     flipped[60] ^= 1;
     let mut newer = good.clone();
@@ -167,11 +223,17 @@ fn killed_process_resumes_to_the_reference_proof() {
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        // Let it add at least one commitment, then kill it a little later.
-        let before = fs::metadata(&path).map_or(0, |m| m.len());
-        while child.try_wait().unwrap().is_none()
-            && fs::metadata(&path).map_or(0, |m| m.len()) == before
-        {
+        // Let it save something new, then kill it a little later.
+        let progress = || {
+            let files = fs::read_dir(dir.path()).unwrap().flatten();
+            files
+                .filter(|f| !f.file_name().to_string_lossy().contains(".tmp."))
+                .filter_map(|f| f.metadata().ok())
+                .map(|m| m.len())
+                .sum::<u64>()
+        };
+        let before = progress();
+        while child.try_wait().unwrap().is_none() && progress() == before {
             sleep(Duration::from_micros(200));
         }
         sleep(Duration::from_micros(kills * 700 % 5000));
@@ -180,7 +242,7 @@ fn killed_process_resumes_to_the_reference_proof() {
         if output.status.success() {
             let line = String::from_utf8(output.stdout).unwrap();
             assert!(line.starts_with(&reference), "{line}");
-            assert!(line.contains("verified=true") && !line.contains("reused=0 "));
+            assert!(line.contains("verified=true") && !line.contains("=0 computed"));
             break;
         }
         kills += 1;

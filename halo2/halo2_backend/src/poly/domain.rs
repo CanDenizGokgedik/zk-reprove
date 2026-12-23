@@ -1,7 +1,7 @@
 //! Contains utilities for performing polynomial arithmetic over an evaluation
 //! domain that is of a suitable size for the application.
 
-use crate::arithmetic::parallelize;
+use crate::arithmetic::{lagrange_interpolate, parallelize};
 
 use super::{Coeff, ExtendedLagrangeCoeff, LagrangeCoeff, Polynomial};
 use group::ff::{BatchInvert, Field};
@@ -241,6 +241,96 @@ impl<F: WithSmallOrderMulGroup<3>> EvaluationDomain<F> {
             values: a.values,
             _marker: PhantomData,
         }
+    }
+
+    /// Number of size-n cosets that make up the extended domain. Coset `part` holds the
+    /// extended rows congruent to `part` modulo this number, so rotations stay within it.
+    pub fn num_parts(&self) -> usize {
+        1 << (self.extended_k - self.k)
+    }
+
+    /// The rows of [`Self::coeff_to_extended`] in coset `part`, by a size-n FFT.
+    pub fn coeff_to_part(
+        &self,
+        mut a: Polynomial<F, Coeff>,
+        part: usize,
+    ) -> Polynomial<F, ExtendedLagrangeCoeff> {
+        assert_eq!(a.values.len(), 1 << self.k);
+        assert!(part < self.num_parts());
+
+        Self::distribute_powers(&mut a.values, self.part_shift(part), F::ONE);
+        best_fft(&mut a.values, self.omega, self.k);
+
+        Polynomial {
+            values: a.values,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Coset `part` is `part_shift(part) * H`, with H the original domain.
+    fn part_shift(&self, part: usize) -> F {
+        self.g_coset * self.extended_omega.pow_vartime([part as u64])
+    }
+
+    /// Multiplies `a[i]` by `scale * base^i`.
+    fn distribute_powers(a: &mut [F], base: F, scale: F) {
+        parallelize(a, |a, index| {
+            let mut power = scale * base.pow_vartime([index as u64]);
+            for a in a {
+                *a *= power;
+                power *= base;
+            }
+        });
+    }
+
+    /// First half of recovering h(X) from the values of h(X) * (X^n - 1) in coset `part`.
+    ///
+    /// On the coset X^n is a constant c, so h(X) = h_0(X) + X^n h_1(X) + ... agrees there
+    /// with the polynomial `sum_m c^m h_m(X)` of degree below n. Returns its coefficients.
+    pub fn quotient_part(&self, mut values: Vec<F>, part: usize) -> Vec<F> {
+        assert_eq!(values.len(), 1 << self.k);
+        let shift = self.part_shift(part);
+        let vanishing = shift.pow_vartime([1 << self.k]) - F::ONE;
+
+        best_fft(&mut values, self.omega_inv, self.k);
+        Self::distribute_powers(
+            &mut values,
+            shift.invert().unwrap(),
+            self.ifft_divisor * vanishing.invert().unwrap(),
+        );
+        values
+    }
+
+    /// Second half: the coefficients of h(X), from [`Self::quotient_part`] of the first
+    /// `get_quotient_poly_degree()` cosets. That many determine h(X); the extended domain
+    /// has more only because its size is a power of two.
+    pub fn quotient_from_parts(&self, parts: &[Vec<F>]) -> Vec<F> {
+        let degree = self.get_quotient_poly_degree();
+        assert_eq!(parts.len(), degree);
+        let n = 1 << self.k;
+
+        // Coefficient i of all parts is a Vandermonde system in h_0[i], h_1[i], ...
+        let points: Vec<F> = (0..degree)
+            .map(|part| self.part_shift(part).pow_vartime([n as u64]))
+            .collect();
+        let inverse: Vec<Vec<F>> = (0..degree)
+            .map(|part| {
+                let mut unit = vec![F::ZERO; degree];
+                unit[part] = F::ONE;
+                lagrange_interpolate(&points, &unit)
+            })
+            .collect();
+
+        let mut h = vec![F::ZERO; degree * n];
+        parallelize(&mut h, |h, start| {
+            for (offset, h) in h.iter_mut().enumerate() {
+                let (m, i) = ((start + offset) / n, (start + offset) % n);
+                for (values, row) in parts.iter().zip(&inverse) {
+                    *h += values[i] * row[m];
+                }
+            }
+        });
+        h
     }
 
     // Compute L_i(X) in the extended co-domain, where
@@ -568,6 +658,50 @@ fn test_rotate() {
         eval_polynomial(&poly[..], x * domain.omega_inv),
         eval_polynomial(&poly_rotated_prev[..], x)
     );
+}
+
+#[test]
+fn test_coeff_to_part() {
+    use halo2curves::pasta::pallas::Scalar;
+    use rand_core::OsRng;
+
+    let domain = EvaluationDomain::<Scalar>::new(6, 5);
+    let poly = domain.coeff_from_vec((0..1 << 5).map(|_| Scalar::random(OsRng)).collect());
+    let extended = domain.coeff_to_extended(poly.clone());
+    let parts = domain.num_parts();
+    assert_eq!(parts, 8);
+    for part in 0..parts {
+        let expected: Vec<_> = extended[part..].iter().step_by(parts).copied().collect();
+        assert_eq!(domain.coeff_to_part(poly.clone(), part).values, expected);
+    }
+}
+
+#[test]
+fn test_quotient_from_parts() {
+    use halo2curves::pasta::pallas::Scalar;
+    use rand_core::OsRng;
+
+    // Quotient degrees below, at and above a power of two.
+    for j in [3, 4, 5, 6, 9, 10] {
+        let domain = EvaluationDomain::<Scalar>::new(j, 4);
+        let degree = domain.get_quotient_poly_degree();
+        assert!(degree <= domain.num_parts());
+        let n = 1 << 4;
+        let h: Vec<_> = (0..degree * n).map(|_| Scalar::random(OsRng)).collect();
+        let parts: Vec<_> = (0..degree)
+            .map(|part| {
+                let values = (0..n)
+                    .map(|row| {
+                        let x = domain.part_shift(part) * domain.omega.pow([row as u64]);
+                        let h_x = crate::arithmetic::eval_polynomial(&h, x);
+                        h_x * (x.pow([n as u64]) - Scalar::ONE)
+                    })
+                    .collect();
+                domain.quotient_part(values, part)
+            })
+            .collect();
+        assert_eq!(domain.quotient_from_parts(&parts), h, "degree {degree}");
+    }
 }
 
 #[test]

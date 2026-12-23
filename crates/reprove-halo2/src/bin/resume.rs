@@ -12,7 +12,7 @@ fn main() -> std::io::Result<()> {
     };
     let job = Job::new(k.parse().expect("k"), [42; 32]);
     let threads = threads.parse().expect("threads");
-    let run = job.prove_resumable(threads, path.as_ref(), |n| eprintln!("saved {n}"))?;
+    let run = job.prove_resumable(threads, path.as_ref(), |saved| eprintln!("saved {saved:?}"))?;
     if let Some(why) = run.rejection {
         eprintln!("checkpoint not used: {why}");
     }

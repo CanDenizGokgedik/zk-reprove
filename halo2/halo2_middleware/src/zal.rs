@@ -58,8 +58,14 @@ pub mod traits {
         fn msm(&self, coeffs: &[C::Scalar], base: &[C]) -> C::Curve;
 
         /// Returns `compute()`, or the same values from an earlier run of the same proof.
-        /// The prover wraps its costliest non-MSM step, the quotient polynomial, in this.
-        fn cached(&self, compute: &mut dyn FnMut() -> Vec<C::Scalar>) -> Vec<C::Scalar> {
+        /// The prover wraps its costliest non-MSM step in this: the quotient polynomial,
+        /// computed in independent parts numbered from 0.
+        fn cached(
+            &self,
+            part: usize,
+            compute: &mut dyn FnMut() -> Vec<C::Scalar>,
+        ) -> Vec<C::Scalar> {
+            let _ = part;
             compute()
         }
 

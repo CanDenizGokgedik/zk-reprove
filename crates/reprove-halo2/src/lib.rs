@@ -34,9 +34,9 @@ use halo2curves::{
     ff::PrimeField,
 };
 use rand_core::RngCore;
-use reprove_checkpoint::{Checkpoint, Keys, Rejection, Sealed};
+use reprove_checkpoint::{Checkpoint, Keys, Rejection};
 use reprove_rand::{RandomnessSource, Seed};
-use resume::ResumableMsm;
+use resume::{part_path, ResumableMsm, Saved};
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -253,12 +253,12 @@ impl<C: Workload> ProvingJob<C> {
     }
 
     /// Proves while keeping a checkpoint at `path`, continuing from it if it is usable.
-    /// `on_save(n)` runs after the checkpoint holding `n` commitments is on disk.
+    /// `on_save` runs each time more progress is on disk.
     pub fn prove_resumable(
         &self,
         threads: usize,
         path: &Path,
-        on_save: impl FnMut(usize) + Send,
+        on_save: impl FnMut(Saved) + Send,
     ) -> io::Result<Resumed> {
         let source = self.source();
         let (checkpoint, rejection) = Checkpoint::open(
@@ -271,10 +271,8 @@ impl<C: Workload> ProvingJob<C> {
         let engine = ResumableMsm::new(
             H2cEngine::new(),
             checkpoint,
-            Sealed::new(
-                &quotient_path(path, &source),
-                source.subkey("quotient-cache"),
-            ),
+            quotient_prefix(path, &source),
+            source.subkey("quotient-cache"),
             source.subkey("commitment-tag"),
             on_save,
         );
@@ -287,18 +285,26 @@ impl<C: Workload> ProvingJob<C> {
             computed: stats.computed,
             save_error: stats.save_error,
             quotient_reused: stats.quotient_reused,
+            quotient_computed: stats.quotient_computed,
             cache_error: stats.cache_error,
         })
     }
 
-    /// Where [`Self::prove_resumable`] keeps the encrypted quotient for this job.
-    pub fn quotient_path(&self, path: &Path) -> PathBuf {
-        quotient_path(path, &self.source())
+    /// Where [`Self::prove_resumable`] keeps a part of the quotient for this job.
+    pub fn quotient_path(&self, path: &Path, part: usize) -> PathBuf {
+        part_path(&quotient_prefix(path, &self.source()), part)
+    }
+
+    /// Number of parts the quotient is computed in.
+    pub fn quotient_parts(&self) -> usize {
+        self.pk.get_vk().get_domain().get_quotient_poly_degree()
     }
 
     /// Deletes this job's files. Call it once the proof is stored safely.
     pub fn discard_checkpoint(&self, path: &Path) -> io::Result<()> {
-        for file in [path, &self.quotient_path(path)] {
+        let prefix = quotient_prefix(path, &self.source());
+        let parts = (0..self.quotient_parts()).map(|part| part_path(&prefix, part));
+        for file in std::iter::once(path.to_owned()).chain(parts) {
             match fs::remove_file(file) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
                 _ => {}
@@ -383,20 +389,21 @@ pub struct Resumed {
     pub computed: usize,
     /// First failure to write the checkpoint. The proof itself is unaffected.
     pub save_error: Option<io::Error>,
-    /// The quotient polynomial came from the encrypted cache.
-    pub quotient_reused: bool,
-    /// Failure to write that cache. The proof itself is unaffected.
+    /// Parts of the quotient read from their encrypted files, and computed in this run.
+    pub quotient_reused: usize,
+    pub quotient_computed: usize,
+    /// First failure to write such a file. The proof itself is unaffected.
     pub cache_error: Option<io::Error>,
 }
 
 /// Named after the job, so that jobs sharing a checkpoint path do not evict each other.
-fn quotient_path(path: &Path, source: &RandomnessSource) -> PathBuf {
+fn quotient_prefix(path: &Path, source: &RandomnessSource) -> PathBuf {
     let id: String = source.subkey("job-id")[..8]
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
     let mut name = path.as_os_str().to_owned();
-    name.push(format!(".{id}.quotient"));
+    name.push(format!(".{id}.quotient."));
     name.into()
 }
 

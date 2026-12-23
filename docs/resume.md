@@ -13,18 +13,32 @@ indeksli olduğu için n'inci çağrının girdisi aynı işin her çalışması
 Commitment'lar için halo2 prover'ında değişiklik yapılmadı. Transcript kaydına da gerek kalmadı: commitment'lar aynı olduğu
 için transcript kendiliğinden aynı çıkar.
 
-### Quotient önbelleği
+### Quotient, parça parça
 
-Commitment'lardan sonra en pahalı adım quotient polinomudur. `MsmAccel::cached` kancası üzerinden ayrı bir dosyada
-saklanır (`<ad>.<iş>.quotient`). Witness bilgisinden türediği için XChaCha20-Poly1305 ile şifrelenir; anahtar K'dan
-türetilir, her yazmada yeni rastgele nonce kullanılır.
+Commitment'lardan sonra en pahalı adım quotient polinomu h(X)'tir. Eskiden tek parça hesaplanıyordu ve ortasında
+kesilirse baştan başlıyordu. Artık birbirinden bağımsız parçalara bölünüyor:
 
-Quotient, iş ile ondan önce commit edilen polinomların fonksiyonudur. Dosya ikisine de bağlıdır: anahtar işe, ek
-doğrulama verisi (AAD) o ana kadarki bütün etiketlerin hash'ine. Başka bir durumdan kalan ya da bozulmuş dosya
-açılmaz ve quotient yeniden hesaplanır. Bu, tasarım dokümanındaki "yeniden türetilen değerle karşılaştır" kuralından
-farklıdır: değer yeniden hesaplanmaz, onu belirleyen girdilerin aynı olduğu doğrulanır.
+- Genişletilmiş alan, `n` boyutlu coset'lerin birleşimidir. Satır rotasyonları aynı coset içinde kaldığı için her
+  coset, `n` boyutlu FFT'lerle tek başına hesaplanabilir (`evaluate_h_part`).
+- Bir coset üzerinde X^n sabittir. h(X) = h_0(X) + X^n h_1(X) + ... orada derecesi n'den küçük bir polinoma iner.
+  `d` parçalı bir quotient'i `d` coset belirler; katsayılar küçük bir Vandermonde sistemiyle bulunur
+  (`quotient_from_parts`).
+- Genişletilmiş alanın boyutu 2'nin kuvveti olmak zorunda olduğu için stok kod gerekenden fazla coset hesaplayabilir.
+  Merkle devresinde 8 yerine 5 coset yetiyor. Yapay test devresinde ikisi de 4, orada fark yok.
 
-Proof güvenle saklandıktan sonra `discard_checkpoint` iki dosyayı da siler.
+Proof değişmez. Önceki sürümle iki devrede de (k = 14, 16) aynı hash'ler çıktı; snark-stream'in iki ayrı quotient
+yolu da k = 10'da aynı katsayıları verdi.
+
+Her parça `MsmAccel::cached` kancası üzerinden kendi dosyasında saklanır (`<ad>.<iş>.quotient.<parça>`). Witness
+bilgisinden türediği için XChaCha20-Poly1305 ile şifrelenir; anahtar K'dan türetilir, her yazmada yeni rastgele nonce
+kullanılır.
+
+Dosya; işe (anahtar), parça numarasına ve o ana kadarki bütün etiketlere (AAD) bağlıdır. Başka bir durumdan kalan,
+başka parçaya ait ya da bozulmuş dosya açılmaz ve yalnızca o parça yeniden hesaplanır. Bu, tasarım dokümanındaki
+"yeniden türetilen değerle karşılaştır" kuralından farklıdır: değer yeniden hesaplanmaz, onu belirleyen girdilerin
+aynı olduğu doğrulanır.
+
+Proof güvenle saklandıktan sonra `discard_checkpoint` bütün dosyaları siler.
 
 ## Checkpoint dosyasında ne var
 
@@ -44,16 +58,18 @@ E1 ve E2 ayrıca Merkle devresinde k = 11'de denendi ve aynı sonucu verdi.
 
 | Deney | Ne denendi | Sonuç |
 |---|---|---|
-| E1 + E2 | 15 commitment'ın her birinden sonra kesip 2, 4 veya 8 thread ile devam | Hep referans proof |
+| E1 + E2 | Her commitment'tan ve her quotient parçasından sonra kesip 2, 4 veya 8 thread ile devam | Hep referans proof |
 | E5 | Aynı dosyadan aynı anda iki devam | İki özdeş proof |
 | E6 | Başka seed, başka devre, bozuk, yeni sürüm, yarım dosya | Hepsi reddedildi, iş baştan bitti |
 | E6 | Küçük bir dosyada her byte'ı bozma ve her uzunlukta kesme | Hepsi reddedildi |
-| Önbellek | Bozuk dosya, silinmiş checkpoint, aynı yolda başka iş | Referans proof; bozuksa yeniden hesaplandı |
+| Quotient | Bozuk veya silinmiş parça, silinmiş checkpoint, aynı yolda başka iş | Referans proof; yalnızca o parça yeniden hesaplandı |
 | E7 | Gerçek süreci art arda `SIGKILL` ile öldürme, thread sayısını değiştirme | Referans proof |
 
 `SIGKILL` süreç ölümünü dener, elektrik kesintisini değil. Ona karşı `fsync` kullanılıyor ama bu test edilmedi.
 
 ## Maliyet ve kazanç
+
+> **Bu tablolar tek parça quotient'li önceki sürüme ait** (`bbd65ff`). Parçalı sürümün ölçümü eklenecek.
 
 Apple M1, 8 thread, üç çalıştırmanın ortancası. "Devam" yüzdeleri checkpoint'siz baştan başlamaya göredir.
 
@@ -106,5 +122,5 @@ cargo run --release -p reprove-halo2 --example resume_cost merkle 14 16 18
 ## Sınırlar
 
 - Streaming SRS modu MSM motorunu atladığı için checkpoint'e girmiyor.
-- Quotient dosyası k ile büyür: bu devrede k = 20 için yaklaşık 134 MB beklenir. Seed ele geçerse dosya da okunur.
+- Quotient dosyaları toplam `d * n * 32` byte tutar: Merkle devresinde k = 20 için yaklaşık 168 MB. Seed ele geçerse dosya da okunur.
 - Seed saklama ve taşıma çağıranın sorumluluğunda.

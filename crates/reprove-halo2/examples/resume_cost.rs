@@ -2,7 +2,7 @@
 //! Usage: `resume_cost [merkle] [k ...]` (default 14 16).
 //! Reports medians of three runs on all cores.
 
-use reprove_halo2::{Job, MerkleJob, ProvingJob, Workload};
+use reprove_halo2::{resume::Saved, Job, MerkleJob, ProvingJob, Workload};
 use std::{fs, time::Instant};
 
 fn median_ms(mut run: impl FnMut()) -> f64 {
@@ -38,58 +38,80 @@ fn main() -> std::io::Result<()> {
     Ok(())
 }
 
+/// What was on disk after one save, and when it got there.
+struct Point {
+    checkpoint: Vec<u8>,
+    commitments: usize,
+    parts: usize,
+    seconds: f64,
+}
+
 fn measure<C: Workload>(k: u32, job: ProvingJob<C>) -> std::io::Result<()> {
     let threads = std::thread::available_parallelism()?.get();
     let dir = std::env::temp_dir().join(format!("reprove-cost-{}", std::process::id()));
     fs::create_dir(&dir)?;
     let path = dir.join("job.ckpt");
 
-    let cache = job.quotient_path(&path);
-    // After each commitment: the checkpoint, whether the quotient was saved, elapsed time.
-    let mut files: Vec<(Vec<u8>, bool, f64)> = Vec::new();
+    let (mut points, mut commitments, mut parts) = (Vec::<Point>::new(), 0, 0);
     let start = Instant::now();
-    job.prove_resumable(threads, &path, |_| {
-        files.push((
-            fs::read(&path).unwrap(),
-            cache.exists(),
-            start.elapsed().as_secs_f64(),
-        ))
+    job.prove_resumable(threads, &path, |saved| {
+        match saved {
+            Saved::Commitments(n) => commitments = n,
+            Saved::QuotientPart(_) => parts += 1,
+        }
+        points.push(Point {
+            checkpoint: fs::read(&path).unwrap(),
+            commitments,
+            parts,
+            seconds: start.elapsed().as_secs_f64(),
+        });
     })?;
     let full = start.elapsed().as_secs_f64();
-    let total = files.len();
-    let quotient = fs::read(&cache)?;
+    let total = job.quotient_parts();
+    let files: Vec<_> = (0..total)
+        .map(|part| job.quotient_path(&path, part))
+        .map(|file| fs::read(&file).map(|bytes| (file, bytes)))
+        .collect::<Result<_, _>>()?;
+    let quotient_mb = files.iter().map(|f| f.1.len()).sum::<usize>() as f64 / 1e6;
 
     let plain = median_ms(|| drop(job.prove(threads)));
     let saving = median_ms(|| {
         job.discard_checkpoint(&path).unwrap();
         job.prove_resumable(threads, &path, |_| {}).unwrap();
     });
+    println!("k={k}, {threads} threads, {commitments} commitments, quotient {total} parts, {quotient_mb:.1} MB");
+    println!("  no checkpoint        {plain:6.0} ms");
     println!(
-        "k={k}, {threads} threads, {total} commitments, checkpoint {} bytes, quotient {:.1} MB",
-        files[total - 1].0.len(),
-        quotient.len() as f64 / 1e6
-    );
-    println!("  no checkpoint          {plain:8.0} ms");
-    println!(
-        "  writing checkpoints    {saving:8.0} ms  ({:+.1}%)",
+        "  writing checkpoints  {saving:6.0} ms  ({:+.1}%)",
         (saving / plain - 1.0) * 100.0
     );
-    for done in [total / 4, total / 2, total * 3 / 4, total] {
-        let (checkpoint, has_quotient, reached) = &files[done - 1];
+    println!("  interrupted at  commitments  parts  resume    vs restart");
+
+    let first_part = points.iter().position(|p| p.parts == 1).unwrap();
+    for i in [
+        first_part - 1,
+        first_part + total / 4 - 1,
+        first_part + total / 2 - 1,
+        first_part + total - 1,
+        points.len() - 1,
+    ] {
+        let point = &points[i];
         let ms = median_ms(|| {
             job.discard_checkpoint(&path).unwrap();
-            fs::write(&path, checkpoint).unwrap();
-            if *has_quotient {
-                fs::write(&cache, &quotient).unwrap();
+            fs::write(&path, &point.checkpoint).unwrap();
+            for (file, bytes) in &files[..point.parts] {
+                fs::write(file, bytes).unwrap();
             }
             let run = job.prove_resumable(threads, &path, |_| {}).unwrap();
-            assert_eq!((run.reused, run.quotient_reused), (done, *has_quotient));
+            assert_eq!(run.reused, point.commitments);
+            assert_eq!(run.quotient_reused, point.parts);
         });
         println!(
-            "  resume from {done:2}/{total}      {ms:8.0} ms  ({:.0}% of a restart), reached {:.0}% into the run{}",
+            "  {:3.0}% of the run  {:2}/{commitments}        {}/{total}    {ms:5.0} ms  {:3.0}%",
+            point.seconds / full * 100.0,
+            point.commitments,
+            point.parts,
             ms / plain * 100.0,
-            reached / full * 100.0,
-            if *has_quotient { ", quotient saved" } else { "" }
         );
     }
     fs::remove_dir_all(&dir)
