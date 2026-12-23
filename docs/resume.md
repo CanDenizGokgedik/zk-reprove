@@ -40,6 +40,8 @@ kayıt.
 
 ## Testler (k = 8)
 
+E1 ve E2 ayrıca Merkle devresinde k = 11'de denendi ve aynı sonucu verdi.
+
 | Deney | Ne denendi | Sonuç |
 |---|---|---|
 | E1 + E2 | 15 commitment'ın her birinden sonra kesip 2, 4 veya 8 thread ile devam | Hep referans proof |
@@ -53,7 +55,31 @@ kayıt.
 
 ## Maliyet ve kazanç
 
-Apple M1, 8 thread, 15 commitment, üç çalıştırmanın ortancası. Tek test devresi.
+Apple M1, 8 thread, üç çalıştırmanın ortancası. "Devam" yüzdeleri checkpoint'siz baştan başlamaya göredir.
+
+### Merkle üyelik devresi
+
+20 seviyeli ağaçta toplu üyelik: gizli kimlikler ve yollar, tek açık kök. Hash, circomlib ile aynı parametreli
+Poseidon (BN254, 8 + 57 tur); yayımlanmış test vektörüyle doğrulandı. 12 commitment var.
+
+| | k = 14 | k = 16 | k = 18 |
+|---|---|---|---|
+| Üyelik sayısı | 11 | 46 | 186 |
+| Quotient dosyası | 2,6 MB | 10,5 MB | 41,9 MB |
+| Checkpoint'siz | 487 ms | 1815 ms | 7156 ms |
+| Checkpoint yazarak | +%24 | +%10 | +%7 |
+| 3/12'den devam (sürenin %16-19'unda kesinti) | %105 | %97 | %96 |
+| 6/12'den devam (sürenin %67-75'inde, quotient hazır) | %51 | %43 | %39 |
+| 9/12'den devam (sürenin %82-86'sında) | %33 | %29 | %27 |
+| 12/12'den devam (sürenin sonunda) | %15 | %15 | %16 |
+
+**Kazanç, quotient diske yazıldıktan sonra başlıyor; bu da sürenin yaklaşık %70'i.** Quotient hesabı tek parça
+olduğu için ortasında kesilirse o ana kadarki iş kaybolur. Kesinti anı rastgele dağılıyorsa işlerin çoğunda
+bugünkü resume belirgin bir süre kazandırmaz. Sıradaki iyileştirme quotient'i parça parça saklamak olmalı.
+
+### Yapay test devresi
+
+Bütün argümanları (lookup, shuffle, iki faz) içeren devre. 15 commitment.
 
 | | k = 14 | k = 16 | k = 18 |
 |---|---|---|---|
@@ -65,15 +91,16 @@ Apple M1, 8 thread, 15 commitment, üç çalıştırmanın ortancası. Tek test 
 | 11/15'ten devam (quotient hazır) | %49 | %47 | %45 |
 | 15/15'ten devam (quotient hazır) | %23 | %25 | %27 |
 
-Devam satırları, checkpoint'siz baştan başlamanın yüzdesidir. Quotient yalnızca o noktada gerçekten diskte
+Quotient yalnızca o noktada gerçekten diskte
 olacaksa kullanıldı. Önbellek eklenmeden önce 15/15'ten devam k = 14'te %43, k = 16'da %49'du.
 
-- **Kazanç geç kesintide.** Quotient hesaplanmadan önceki kesintilerde (ilk yarı) devam etmek baştan başlamak
-  kadar sürüyor. Aşama 1-3'ün FFT'leri ve çarpım polinomları tekrarlanıyor.
+- **Kazanç geç kesintide.** Quotient saklanmadan önceki kesintilerde devam etmek baştan başlamak kadar
+  sürüyor. Aşama 1-3'ün FFT'leri ve çarpım polinomları tekrarlanıyor.
 - **Ek yükün payı k büyüdükçe azalıyor.** k > 18 ölçülmedi.
 
 ```bash
 cargo run --release -p reprove-halo2 --example resume_cost
+cargo run --release -p reprove-halo2 --example resume_cost merkle 14 16 18
 ```
 
 ## Sınırlar

@@ -1,6 +1,7 @@
-//! Experiment harness: one circuit that exercises every blinding site of the prover,
-//! proved from a fixed job key under a chosen thread count.
+//! Experiment harness: circuits proved from a fixed job key under a chosen thread count.
 
+pub mod merkle;
+pub mod poseidon;
 pub mod resume;
 
 use blake2b_simd::Params as Blake2b;
@@ -53,7 +54,15 @@ pub struct Config {
     challenge: Challenge,
 }
 
-/// Two-phase advice, a lookup (`a` in range), a permutation argument (copies and the
+/// A circuit with a fixed witness, sized to fill `2^k` rows.
+pub trait Workload: Circuit<Fr> + Clone + Sync {
+    fn new(k: u32) -> Self;
+    fn instances(&self) -> Vec<Vec<Fr>>;
+    /// Everything secret the proof depends on, encoded injectively for a given circuit.
+    fn witness_bytes(&self) -> Vec<u8>;
+}
+
+/// Exercises every blinding site of the prover: two-phase advice, a lookup (`a` in range), a permutation argument (copies and the
 /// public input) and a shuffle (`b` is `a` reversed).
 #[derive(Clone)]
 pub struct AllArguments {
@@ -69,6 +78,22 @@ impl AllArguments {
     fn value(&self, row: usize) -> Option<u64> {
         self.offset
             .map(|o| (row as u64 * 7 + o) % self.rows() as u64)
+    }
+}
+
+impl Workload for AllArguments {
+    fn new(k: u32) -> Self {
+        Self { k, offset: Some(3) }
+    }
+
+    fn instances(&self) -> Vec<Vec<Fr>> {
+        vec![vec![Fr::from(self.value(0).unwrap())]]
+    }
+
+    fn witness_bytes(&self) -> Vec<u8> {
+        (0..self.rows())
+            .flat_map(|i| self.value(i).unwrap().to_le_bytes())
+            .collect()
     }
 }
 
@@ -159,15 +184,20 @@ impl Circuit<Fr> for AllArguments {
 }
 
 /// Fixed proving inputs, plus the blinding seed.
-pub struct Job {
+pub struct ProvingJob<C> {
     params: ParamsKZG<Bn256>,
     pk: ProvingKey<G1Affine>,
-    circuits: Vec<AllArguments>,
+    circuits: Vec<C>,
     instances: Vec<Vec<Vec<Fr>>>,
     seed: Seed,
 }
 
-impl Job {
+/// A job for the circuit that uses every argument.
+pub type Job = ProvingJob<AllArguments>;
+/// A job for batched Merkle membership.
+pub type MerkleJob = ProvingJob<merkle::MerkleBatch>;
+
+impl<C: Workload> ProvingJob<C> {
     /// One circuit. The SRS secret is derived from a constant: test use only.
     pub fn new(k: u32, seed: [u8; 32]) -> Self {
         Self::with_circuits(k, seed, 1)
@@ -177,15 +207,14 @@ impl Job {
     pub fn with_circuits(k: u32, seed: [u8; 32], count: usize) -> Self {
         let srs_rng = RandomnessSource::from_key([0x5a; 32]).sequential_rng();
         let params = ParamsKZG::<Bn256>::setup(k, srs_rng);
-        let circuit = AllArguments { k, offset: Some(3) };
+        let circuit = C::new(k);
         let vk = keygen_vk(&params, &circuit).expect("keygen_vk");
         let pk = keygen_pk(&params, vk, &circuit).expect("keygen_pk");
-        let x = Fr::from(circuit.value(0).unwrap());
         Self {
             params,
             pk,
+            instances: vec![circuit.instances(); count],
             circuits: vec![circuit; count],
-            instances: vec![vec![vec![x]]; count],
             seed: Seed::new(seed),
         }
     }
@@ -202,7 +231,7 @@ impl Job {
         let witness: Vec<u8> = self
             .circuits
             .iter()
-            .flat_map(|c| (0..c.rows()).flat_map(|i| c.value(i).unwrap().to_le_bytes()))
+            .flat_map(|c| c.witness_bytes())
             .collect();
         RandomnessSource::derive(
             &self.seed,
@@ -343,7 +372,7 @@ impl Job {
     }
 }
 
-/// Result of [`Job::prove_resumable`].
+/// Result of [`ProvingJob::prove_resumable`].
 pub struct Resumed {
     pub proof: Vec<u8>,
     /// Why an existing checkpoint was not used, if there was one.

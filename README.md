@@ -8,7 +8,7 @@ randomness is never stored: it is re-derived from a secret seed. The protocol, t
 and the verifier stay unchanged.
 
 > **Status: early research prototype.** Resume works for the in-memory KZG prover, but only saves
-> time once the proof is past its halfway point. The code has not been audited. Do not use
+> time for interruptions in roughly the last third of the run. The code has not been audited. Do not use
 > it in production.
 
 ## What works today
@@ -32,14 +32,18 @@ A checkpoint (about 1 KB here) is written after every commitment, and the quotie
 kept in a separate encrypted file. A run that is killed at any
 point, even repeatedly and with a different thread count each time, ends with the reference proof.
 
-| 8 threads, Apple M1 | k = 14 | k = 16 | k = 18 |
-|---|---|---|---|
-| Overhead of writing checkpoints | +25% | +12% | +8% |
-| Resume after 7 of 15 commitments, relative to a restart | 96% | 93% | 92% |
-| Resume after 11 of 15 | 49% | 47% | 45% |
-| Resume after all 15 | 23% | 25% | 27% |
+Measured on a batched Merkle membership circuit (Poseidon with circomlib's parameters, depth 20;
+11, 46 and 186 memberships), 8 threads, Apple M1. Resume times are relative to a restart.
 
-Before the quotient is computed, a resume is no faster than a restart. See
+| | k = 14 | k = 16 | k = 18 |
+|---|---|---|---|
+| Overhead of writing checkpoints | +24% | +10% | +7% |
+| Interrupted 16-19% into the run | 105% | 97% | 96% |
+| Interrupted 67-75% into the run, quotient just saved | 51% | 43% | 39% |
+| Interrupted at the very end | 15% | 15% | 16% |
+
+The savings start only once the quotient is saved, about 70% into the run. Before that, a resume
+is no faster than a restart. See
 [docs/resume.md](docs/resume.md) for the design, the tests and the limits.
 
 ## Roadmap
@@ -49,7 +53,8 @@ Before the quotient is computed, a resume is no faster than a restart. See
 - [x] Position-indexed derivation for every blinding site
 - [x] Checkpoints and resume that skip finished commitments
 - [x] Encrypted cache for the quotient
-- [ ] Savings for interruptions in the first half
+- [x] A realistic circuit: Poseidon Merkle membership
+- [ ] Savings for interruptions before the quotient is saved
 - [ ] Resume in streaming mode
 - [ ] Same proof across in-memory and streaming modes, and across x86-64 and ARM64
 - [ ] TLA+ model of the checkpoint state machine
@@ -72,7 +77,7 @@ cargo run --release -p reprove-halo2 --bin resume -- 16 8 /tmp/job.ckpt
 |---|---|
 | `crates/reprove-rand` | Job key and position-indexed randomness |
 | `crates/reprove-checkpoint` | Checkpoint format, encrypted cache and atomic writes |
-| `crates/reprove-halo2` | Resumable MSM engine, test circuit and experiments |
+| `crates/reprove-halo2` | Resumable MSM engine, test and Merkle circuits, experiments |
 | `halo2` | PSE halo2 with snark-stream's streaming changes, plus the patch below |
 | `halo2-stream` | Streaming support from snark-stream |
 | `patches` | The change ReProve makes to the halo2 fork |
