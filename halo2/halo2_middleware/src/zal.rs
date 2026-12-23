@@ -57,6 +57,12 @@ pub mod traits {
     pub trait MsmAccel<C: CurveAffine> {
         fn msm(&self, coeffs: &[C::Scalar], base: &[C]) -> C::Curve;
 
+        /// Returns `compute()`, or the same values from an earlier run of the same proof.
+        /// The prover wraps its costliest non-MSM step, the quotient polynomial, in this.
+        fn cached(&self, compute: &mut dyn FnMut() -> Vec<C::Scalar>) -> Vec<C::Scalar> {
+            compute()
+        }
+
         // Caching API
         // -------------------------------------------------
         // From here we propose an extended API

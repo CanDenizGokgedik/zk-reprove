@@ -1,4 +1,5 @@
 //! Proves the test circuit with a checkpoint. Kill it and run it again to resume.
+//! The checkpoint files are deleted once the proof is done.
 //! Usage: `resume <k> <threads> <checkpoint path>`
 
 use reprove_halo2::{proof_hash, Job};
@@ -18,12 +19,16 @@ fn main() -> std::io::Result<()> {
     if let Some(e) = run.save_error {
         eprintln!("checkpoint could not be written: {e}");
     }
+    if let Some(e) = run.cache_error {
+        eprintln!("quotient could not be cached: {e}");
+    }
     println!(
-        "{} reused={} computed={} verified={}",
+        "{} reused={} computed={} quotient_reused={} verified={}",
         proof_hash(&run.proof),
         run.reused,
         run.computed,
+        run.quotient_reused,
         job.verify(&run.proof)
     );
-    Ok(())
+    job.discard_checkpoint(path.as_ref())
 }

@@ -2,7 +2,7 @@ use std::iter;
 
 use crate::plonk::Error;
 use group::Curve;
-use halo2_middleware::ff::{Field, FromUniformBytes};
+use halo2_middleware::ff::{Field, FromUniformBytes, WithSmallOrderMulGroup};
 use halo2_middleware::zal::{impls::PlonkEngine, traits::MsmAccel};
 use reprove_rand::{BlindKind, Label, RandomnessSource};
 
@@ -29,6 +29,24 @@ pub(in crate::plonk) struct Constructed<C: CurveAffine> {
 pub(in crate::plonk) struct Evaluated<C: CurveAffine> {
     h_poly: Polynomial<C::Scalar, Coeff>,
     committed: Committed<C>,
+}
+
+/// Coefficients of the quotient h(X), given h(X) * t(X) over the extended domain.
+pub(in crate::plonk) fn quotient_coeffs<F: WithSmallOrderMulGroup<3>>(
+    domain: &EvaluationDomain<F>,
+    h_poly: Polynomial<F, ExtendedLagrangeCoeff>,
+) -> Vec<F> {
+    // Divide by t(X) = X^{params.n} - 1.
+    let h_poly = domain.divide_by_vanishing_poly(h_poly);
+
+    // Obtain final h(X) polynomial
+    let mut h_poly = domain.extended_to_coeff(h_poly);
+
+    // Truncate it to match the size of the quotient polynomial; the
+    // evaluation domain might be slightly larger than necessary because
+    // it always lies on a power-of-two boundary.
+    h_poly.truncate(((1u64 << domain.k()) as usize) * domain.get_quotient_poly_degree());
+    h_poly
 }
 
 impl<C: CurveAffine> Argument<C> {
@@ -82,30 +100,19 @@ impl<C: CurveAffine> Committed<C> {
         engine: &PlonkEngine<C, M>,
         params: &P,
         domain: &EvaluationDomain<C::Scalar>,
-        h_poly: Polynomial<C::Scalar, ExtendedLagrangeCoeff>,
+        h_coeffs: Vec<C::Scalar>,
         rand: &RandomnessSource,
         transcript: &mut T,
     ) -> Result<Constructed<C>, Error>
     where
         C::Scalar: FromUniformBytes<64>,
     {
-        // Divide by t(X) = X^{params.n} - 1.
-        let h_poly = domain.divide_by_vanishing_poly(h_poly);
-
-        // Obtain final h(X) polynomial
-        let mut h_poly = domain.extended_to_coeff(h_poly);
-
-        // Truncate it to match the size of the quotient polynomial; the
-        // evaluation domain might be slightly larger than necessary because
-        // it always lies on a power-of-two boundary.
-        h_poly.truncate(((1u64 << domain.k()) as usize) * domain.get_quotient_poly_degree());
-
         // Split h(X) up into pieces
-        let h_pieces = h_poly
+        let h_pieces = h_coeffs
             .chunks_exact(params.n() as usize)
             .map(|v| domain.coeff_from_vec(v.to_vec()))
             .collect::<Vec<_>>();
-        drop(h_poly);
+        drop(h_coeffs);
         let h_blinds: Vec<_> = h_pieces
             .iter()
             .enumerate()

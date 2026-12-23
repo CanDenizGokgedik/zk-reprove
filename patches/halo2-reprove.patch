@@ -365,7 +365,204 @@
                  advice,
                  witness
                      .into_iter()
-@@ -761,7 +775,8 @@
+@@ -544,15 +558,33 @@
+         // h *only* via the disk-backed path (the in-core evaluate_h is skipped
+         // entirely, so the prover's peak RSS reflects the out-of-core quotient). The
+         // result is byte-identical, so the proof still verifies.
+-        let h_poly = if std::env::var("SS_OOC_REPLACE").is_ok() {
+-            let tile: usize = std::env::var("SS_OOC_TILE")
+-                .ok()
+-                .and_then(|s| s.parse().ok())
+-                .unwrap_or(1 << 12);
+-            let dir = std::env::var("SS_OOC_DIR").unwrap_or_else(|_| "/var/tmp".to_string());
+-            self.pk
+-                .ev
+-                .evaluate_h_ooc_disk(
++        let mut compute_h = || {
++            let h_poly = if std::env::var("SS_OOC_REPLACE").is_ok() {
++                let tile: usize = std::env::var("SS_OOC_TILE")
++                    .ok()
++                    .and_then(|s| s.parse().ok())
++                    .unwrap_or(1 << 12);
++                let dir = std::env::var("SS_OOC_DIR").unwrap_or_else(|_| "/var/tmp".to_string());
++                self.pk
++                    .ev
++                    .evaluate_h_ooc_disk(
++                        self.pk,
++                        &advice_slices,
++                        &instance_slices,
++                        &challenges,
++                        *y,
++                        *beta,
++                        *gamma,
++                        *theta,
++                        &lookups_committed,
++                        &shuffles_committed,
++                        &permutations_committed,
++                        tile,
++                        std::path::Path::new(&dir),
++                    )
++                    .expect("evaluate_h_ooc_disk")
++            } else {
++                self.pk.ev.evaluate_h(
+                     self.pk,
+                     &advice_slices,
+                     &instance_slices,
+@@ -564,71 +596,17 @@
+                     &lookups_committed,
+                     &shuffles_committed,
+                     &permutations_committed,
+-                    tile,
+-                    std::path::Path::new(&dir),
+                 )
+-                .expect("evaluate_h_ooc_disk")
+-        } else {
+-            self.pk.ev.evaluate_h(
+-                self.pk,
+-                &advice_slices,
+-                &instance_slices,
+-                &challenges,
+-                *y,
+-                *beta,
+-                *gamma,
+-                *theta,
+-                &lookups_committed,
+-                &shuffles_committed,
+-                &permutations_committed,
+-            )
+-        };
++            };
+ 
+-        // snark-stream: recompute the quotient out-of-core (tiled, windowed
+-        // cosets, gate evaluator reused unchanged) and assert it is byte-identical.
+-        if std::env::var("SS_CHECK_OOC_H").is_ok() {
+-            let tile: usize = std::env::var("SS_OOC_TILE")
+-                .ok()
+-                .and_then(|s| s.parse().ok())
+-                .unwrap_or(1 << 12);
+-            let h_ooc = self.pk.ev.evaluate_h_ooc(
+-                self.pk,
+-                &advice_slices,
+-                &instance_slices,
+-                &challenges,
+-                *y,
+-                *beta,
+-                *gamma,
+-                *theta,
+-                &lookups_committed,
+-                &shuffles_committed,
+-                &permutations_committed,
+-                tile,
+-            );
+-            assert_eq!(
+-                h_poly.values, h_ooc.values,
+-                "SS_CHECK_OOC_H: evaluate_h_ooc != evaluate_h"
+-            );
+-            eprintln!(
+-                "SS_CHECK_OOC_H: out-of-core quotient == in-core, {} extended values, tile={tile}",
+-                h_poly.values.len()
+-            );
+-        }
+-
+-        // snark-stream aggregate-RAM: recompute the quotient with the fresh cosets
+-        // spilled to disk and read back a window per tile, and the accumulator
+-        // streamed to disk — never the whole extended domain resident at once — and
+-        // assert it is byte-identical to the in-core one.
+-        if std::env::var("SS_CHECK_OOC_DISK").is_ok() {
+-            let tile: usize = std::env::var("SS_OOC_TILE")
+-                .ok()
+-                .and_then(|s| s.parse().ok())
+-                .unwrap_or(1 << 12);
+-            let dir = std::env::var("SS_OOC_DIR").unwrap_or_else(|_| "/var/tmp".to_string());
+-            let h_disk = self
+-                .pk
+-                .ev
+-                .evaluate_h_ooc_disk(
++            // snark-stream: recompute the quotient out-of-core (tiled, windowed
++            // cosets, gate evaluator reused unchanged) and assert it is byte-identical.
++            if std::env::var("SS_CHECK_OOC_H").is_ok() {
++                let tile: usize = std::env::var("SS_OOC_TILE")
++                    .ok()
++                    .and_then(|s| s.parse().ok())
++                    .unwrap_or(1 << 12);
++                let h_ooc = self.pk.ev.evaluate_h_ooc(
+                     self.pk,
+                     &advice_slices,
+                     &instance_slices,
+@@ -641,22 +619,63 @@
+                     &shuffles_committed,
+                     &permutations_committed,
+                     tile,
+-                    std::path::Path::new(&dir),
+-                )
+-                .expect("evaluate_h_ooc_disk");
+-            assert_eq!(
+-                h_poly.values, h_disk.values,
+-                "SS_CHECK_OOC_DISK: evaluate_h_ooc_disk != evaluate_h"
++                );
++                assert_eq!(
++                    h_poly.values, h_ooc.values,
++                    "SS_CHECK_OOC_H: evaluate_h_ooc != evaluate_h"
++                );
++                eprintln!(
++                "SS_CHECK_OOC_H: out-of-core quotient == in-core, {} extended values, tile={tile}",
++                h_poly.values.len()
+             );
+-            eprintln!(
++            }
++
++            // snark-stream aggregate-RAM: recompute the quotient with the fresh cosets
++            // spilled to disk and read back a window per tile, and the accumulator
++            // streamed to disk — never the whole extended domain resident at once — and
++            // assert it is byte-identical to the in-core one.
++            if std::env::var("SS_CHECK_OOC_DISK").is_ok() {
++                let tile: usize = std::env::var("SS_OOC_TILE")
++                    .ok()
++                    .and_then(|s| s.parse().ok())
++                    .unwrap_or(1 << 12);
++                let dir = std::env::var("SS_OOC_DIR").unwrap_or_else(|_| "/var/tmp".to_string());
++                let h_disk = self
++                    .pk
++                    .ev
++                    .evaluate_h_ooc_disk(
++                        self.pk,
++                        &advice_slices,
++                        &instance_slices,
++                        &challenges,
++                        *y,
++                        *beta,
++                        *gamma,
++                        *theta,
++                        &lookups_committed,
++                        &shuffles_committed,
++                        &permutations_committed,
++                        tile,
++                        std::path::Path::new(&dir),
++                    )
++                    .expect("evaluate_h_ooc_disk");
++                assert_eq!(
++                    h_poly.values, h_disk.values,
++                    "SS_CHECK_OOC_DISK: evaluate_h_ooc_disk != evaluate_h"
++                );
++                eprintln!(
+                 "SS_CHECK_OOC_DISK: disk-backed quotient == in-core, {} extended values, tile={tile}",
+                 h_poly.values.len()
+             );
+-        }
++            }
+ 
++            vanishing::prover::quotient_coeffs(&self.pk.vk.domain, h_poly)
++        };
++        let h_coeffs = self.engine.msm_backend.cached(&mut compute_h);
++
+         // 8. Construct the vanishing argument's h(X) commitments --------------------------------------
+         // [TRANSCRIPT-14]
+-        let vanishing = self.gen_constructed_vanishing(vanishing_committed, h_poly)?;
++        let vanishing = self.gen_constructed_vanishing(vanishing_committed, h_coeffs)?;
+ 
+         // 9. Compute x  --------------------------------------------------------------------------------
+         // [TRANSCRIPT-15]
+@@ -761,7 +780,8 @@
          Scheme::Scalar: WithSmallOrderMulGroup<3> + FromUniformBytes<64>,
      {
          let mut lookups_fn =
@@ -375,7 +572,7 @@
               advice: &AdviceSingle<Scheme::Curve, LagrangeCoeff>|
               -> Result<Vec<lookup::prover::Permuted<Scheme::Curve>>, Error> {
                  self.pk
-@@ -769,7 +784,8 @@
+@@ -769,7 +789,8 @@
                      .cs
                      .lookups
                      .iter()
@@ -385,7 +582,7 @@
                          lookup_commit_permuted(
                              &self.engine,
                              lookup,
-@@ -781,7 +797,9 @@
+@@ -781,7 +802,9 @@
                              &self.pk.fixed_values,
                              &instance.instance_values,
                              challenges,
@@ -396,7 +593,7 @@
                              self.transcript,
                          )
                      })
-@@ -791,9 +809,10 @@
+@@ -791,9 +814,10 @@
              .instances
              .iter()
              .zip(self.advices.iter())
@@ -409,7 +606,7 @@
              })
              .collect::<Result<Vec<_>, _>>()?;
  
-@@ -812,7 +831,8 @@
+@@ -812,7 +836,8 @@
              .instances
              .iter()
              .zip(self.advices.iter())
@@ -419,7 +616,7 @@
                  permutation_commit(
                      &self.engine,
                      &self.pk.vk.cs.permutation,
-@@ -824,7 +844,8 @@
+@@ -824,7 +849,8 @@
                      &instance.instance_values,
                      beta,
                      gamma,
@@ -429,7 +626,7 @@
                      self.transcript,
                  )
              })
-@@ -844,18 +865,22 @@
+@@ -844,18 +870,22 @@
          let lookups_committed: Vec<Vec<lookup::prover::Committed<Scheme::Curve>>> =
              permuted_lookups
                  .into_iter()
@@ -455,7 +652,7 @@
                                  self.transcript,
                              )
                          })
-@@ -878,14 +903,16 @@
+@@ -878,14 +908,16 @@
              .instances
              .iter()
              .zip(self.advices.iter())
@@ -474,7 +671,7 @@
                          shuffle_commit_product(
                              &self.engine,
                              shuffle,
-@@ -898,7 +925,9 @@
+@@ -898,7 +930,9 @@
                              &self.pk.fixed_values,
                              &instance.instance_values,
                              challenges,
@@ -485,7 +682,7 @@
                              self.transcript,
                          )
                      })
-@@ -910,12 +939,15 @@
+@@ -910,12 +944,15 @@
  
      fn gen_committed_vanishing(
          &mut self,
@@ -503,11 +700,25 @@
              self.transcript,
          )?;
          Ok(committed_vanishing)
-@@ -961,7 +993,7 @@
+@@ -948,10 +985,7 @@
+     fn gen_constructed_vanishing(
+         &mut self,
+         vanishing: vanishing::prover::Committed<Scheme::Curve>,
+-        h_poly: Polynomial<
+-            <<Scheme as CommitmentScheme>::Curve as CurveAffine>::ScalarExt,
+-            crate::poly::ExtendedLagrangeCoeff,
+-        >,
++        h_coeffs: Vec<Scheme::Scalar>,
+     ) -> Result<vanishing::prover::Constructed<Scheme::Curve>, Error>
+     where
+         Scheme::Scalar: WithSmallOrderMulGroup<3> + FromUniformBytes<64>,
+@@ -960,8 +994,8 @@
+             &self.engine,
              self.params,
              &self.pk.vk.domain,
-             h_poly,
+-            h_poly,
 -            &mut self.rng,
++            h_coeffs,
 +            &self.rand,
              self.transcript,
          )?;
@@ -592,7 +803,7 @@
  use crate::plonk::Error;
  use group::Curve;
 -use halo2_middleware::ff::Field;
-+use halo2_middleware::ff::{Field, FromUniformBytes};
++use halo2_middleware::ff::{Field, FromUniformBytes, WithSmallOrderMulGroup};
  use halo2_middleware::zal::{impls::PlonkEngine, traits::MsmAccel};
 -use rand_chacha::ChaCha20Rng;
 -use rand_core::{RngCore, SeedableRng};
@@ -605,7 +816,29 @@
      plonk::ChallengeX,
      poly::{
          commitment::{Blind, ParamsProver},
-@@ -37,49 +35,31 @@
+@@ -33,53 +31,53 @@
+     committed: Committed<C>,
+ }
+ 
++/// Coefficients of the quotient h(X), given h(X) * t(X) over the extended domain.
++pub(in crate::plonk) fn quotient_coeffs<F: WithSmallOrderMulGroup<3>>(
++    domain: &EvaluationDomain<F>,
++    h_poly: Polynomial<F, ExtendedLagrangeCoeff>,
++) -> Vec<F> {
++    // Divide by t(X) = X^{params.n} - 1.
++    let h_poly = domain.divide_by_vanishing_poly(h_poly);
++
++    // Obtain final h(X) polynomial
++    let mut h_poly = domain.extended_to_coeff(h_poly);
++
++    // Truncate it to match the size of the quotient polynomial; the
++    // evaluation domain might be slightly larger than necessary because
++    // it always lies on a power-of-two boundary.
++    h_poly.truncate(((1u64 << domain.k()) as usize) * domain.get_quotient_poly_degree());
++    h_poly
++}
++
+ impl<C: CurveAffine> Argument<C> {
      pub(in crate::plonk) fn commit<
          P: ParamsProver<C>,
          E: EncodedChallenge<C>,
@@ -664,7 +897,7 @@
  
          // Commit
          let c = params
-@@ -95,7 +75,6 @@
+@@ -95,7 +93,6 @@
      pub(in crate::plonk) fn construct<
          P: ParamsProver<C>,
          E: EncodedChallenge<C>,
@@ -672,23 +905,39 @@
          T: TranscriptWrite<C, E>,
          M: MsmAccel<C>,
      >(
-@@ -104,9 +83,12 @@
+@@ -103,30 +100,23 @@
+         engine: &PlonkEngine<C, M>,
          params: &P,
          domain: &EvaluationDomain<C::Scalar>,
-         h_poly: Polynomial<C::Scalar, ExtendedLagrangeCoeff>,
+-        h_poly: Polynomial<C::Scalar, ExtendedLagrangeCoeff>,
 -        mut rng: R,
++        h_coeffs: Vec<C::Scalar>,
 +        rand: &RandomnessSource,
          transcript: &mut T,
 -    ) -> Result<Constructed<C>, Error> {
+-        // Divide by t(X) = X^{params.n} - 1.
+-        let h_poly = domain.divide_by_vanishing_poly(h_poly);
+-
+-        // Obtain final h(X) polynomial
+-        let mut h_poly = domain.extended_to_coeff(h_poly);
+-
+-        // Truncate it to match the size of the quotient polynomial; the
+-        // evaluation domain might be slightly larger than necessary because
+-        // it always lies on a power-of-two boundary.
+-        h_poly.truncate(((1u64 << domain.k()) as usize) * domain.get_quotient_poly_degree());
+-
 +    ) -> Result<Constructed<C>, Error>
 +    where
 +        C::Scalar: FromUniformBytes<64>,
 +    {
-         // Divide by t(X) = X^{params.n} - 1.
-         let h_poly = domain.divide_by_vanishing_poly(h_poly);
- 
-@@ -126,7 +108,8 @@
-         drop(h_poly);
+         // Split h(X) up into pieces
+-        let h_pieces = h_poly
++        let h_pieces = h_coeffs
+             .chunks_exact(params.n() as usize)
+             .map(|v| domain.coeff_from_vec(v.to_vec()))
+             .collect::<Vec<_>>();
+-        drop(h_poly);
++        drop(h_coeffs);
          let h_blinds: Vec<_> = h_pieces
              .iter()
 -            .map(|_| Blind(C::Scalar::random(&mut rng)))
@@ -697,3 +946,18 @@
              .collect();
  
          // Compute commitments to each h(X) piece
+--- a/halo2_middleware/src/zal.rs
++++ b/halo2_middleware/src/zal.rs
+@@ -57,6 +57,12 @@
+     pub trait MsmAccel<C: CurveAffine> {
+         fn msm(&self, coeffs: &[C::Scalar], base: &[C]) -> C::Curve;
+ 
++        /// Returns `compute()`, or the same values from an earlier run of the same proof.
++        /// The prover wraps its costliest non-MSM step, the quotient polynomial, in this.
++        fn cached(&self, compute: &mut dyn FnMut() -> Vec<C::Scalar>) -> Vec<C::Scalar> {
++            compute()
++        }
++
+         // Caching API
+         // -------------------------------------------------
+         // From here we propose an extended API

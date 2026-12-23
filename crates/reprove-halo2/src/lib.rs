@@ -33,10 +33,13 @@ use halo2curves::{
     ff::PrimeField,
 };
 use rand_core::RngCore;
-use reprove_checkpoint::{Checkpoint, Keys, Rejection};
+use reprove_checkpoint::{Checkpoint, Keys, Rejection, Sealed};
 use reprove_rand::{RandomnessSource, Seed};
 use resume::ResumableMsm;
-use std::{io, path::Path};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -239,6 +242,10 @@ impl Job {
         let engine = ResumableMsm::new(
             H2cEngine::new(),
             checkpoint,
+            Sealed::new(
+                &quotient_path(path, &source),
+                source.subkey("quotient-cache"),
+            ),
             source.subkey("commitment-tag"),
             on_save,
         );
@@ -250,7 +257,25 @@ impl Job {
             reused: stats.reused,
             computed: stats.computed,
             save_error: stats.save_error,
+            quotient_reused: stats.quotient_reused,
+            cache_error: stats.cache_error,
         })
+    }
+
+    /// Where [`Self::prove_resumable`] keeps the encrypted quotient for this job.
+    pub fn quotient_path(&self, path: &Path) -> PathBuf {
+        quotient_path(path, &self.source())
+    }
+
+    /// Deletes this job's files. Call it once the proof is stored safely.
+    pub fn discard_checkpoint(&self, path: &Path) -> io::Result<()> {
+        for file in [path, &self.quotient_path(path)] {
+            match fs::remove_file(file) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     fn prove_with_engine(
@@ -329,6 +354,21 @@ pub struct Resumed {
     pub computed: usize,
     /// First failure to write the checkpoint. The proof itself is unaffected.
     pub save_error: Option<io::Error>,
+    /// The quotient polynomial came from the encrypted cache.
+    pub quotient_reused: bool,
+    /// Failure to write that cache. The proof itself is unaffected.
+    pub cache_error: Option<io::Error>,
+}
+
+/// Named after the job, so that jobs sharing a checkpoint path do not evict each other.
+fn quotient_path(path: &Path, source: &RandomnessSource) -> PathBuf {
+    let id: String = source.subkey("job-id")[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".{id}.quotient"));
+    name.into()
 }
 
 fn digest(data: &[u8]) -> [u8; 32] {

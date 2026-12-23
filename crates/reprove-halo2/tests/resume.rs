@@ -45,6 +45,49 @@ fn resume_after_every_commitment_gives_the_reference_proof() {
     }
 }
 
+/// The quotient is reused once it exists, and damage to its file only costs time.
+#[test]
+fn quotient_cache_is_reused_or_recomputed() {
+    let dir = tempfile::tempdir().unwrap();
+    let job = Job::new(K, SEED);
+    let path = dir.path().join("job.ckpt");
+    let cache = job.quotient_path(&path);
+    let reference = job.prove(1);
+    let run = |reused| {
+        let run = job.prove_resumable(4, &path, |_| {}).unwrap();
+        assert!(run.proof == reference && run.cache_error.is_none());
+        assert_eq!(run.quotient_reused, reused);
+    };
+    run(false);
+    run(true);
+
+    // Without the checkpoint the commitments are recomputed; the quotient still fits.
+    fs::remove_file(&path).unwrap();
+    run(true);
+
+    let mut bytes = fs::read(&cache).unwrap();
+    let mid = bytes.len() / 2;
+    bytes[mid] ^= 1;
+    fs::write(&cache, bytes).unwrap();
+    run(false);
+    run(true);
+
+    job.discard_checkpoint(&path).unwrap();
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+/// Another job at the same path keeps its own quotient.
+#[test]
+fn quotient_cache_is_per_job() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("job.ckpt");
+    let (a, b) = (Job::new(K, SEED), Job::new(K, [1; 32]));
+    a.prove_resumable(2, &path, |_| {}).unwrap();
+    let run = b.prove_resumable(2, &path, |_| {}).unwrap();
+    assert!(!run.quotient_reused && run.proof == b.prove(1));
+    assert!(a.prove_resumable(2, &path, |_| {}).unwrap().quotient_reused);
+}
+
 /// E5: two runs continue from one checkpoint file at the same time.
 #[test]
 fn concurrent_resumes_give_identical_proofs() {

@@ -7,8 +7,8 @@ different thread count or memory mode, and still produce a byte-identical proof.
 randomness is never stored: it is re-derived from a secret seed. The protocol, the proof format
 and the verifier stay unchanged.
 
-> **Status: early research prototype.** Resume works for the in-memory KZG prover but only skips
-> commitments, so it saves about half the time at best. The code has not been audited. Do not use
+> **Status: early research prototype.** Resume works for the in-memory KZG prover, but only saves
+> time once the proof is past its halfway point. The code has not been audited. Do not use
 > it in production.
 
 ## What works today
@@ -28,16 +28,18 @@ All of these proofs verify. This was measured with one test circuit on an Apple 
 
 ### Resume
 
-A checkpoint (about 1 KB here) is written after every commitment. A run that is killed at any
+A checkpoint (about 1 KB here) is written after every commitment, and the quotient polynomial is
+kept in a separate encrypted file. A run that is killed at any
 point, even repeatedly and with a different thread count each time, ends with the reference proof.
 
-| 8 threads, Apple M1 | k = 14 | k = 16 |
-|---|---|---|
-| Overhead of writing checkpoints | +30% | +11% |
-| Resume with 11 of 15 commitments done, relative to a restart | 72% | 71% |
-| Resume with all commitments done, relative to a restart | 43% | 49% |
+| 8 threads, Apple M1 | k = 14 | k = 16 | k = 18 |
+|---|---|---|---|
+| Overhead of writing checkpoints | +25% | +12% | +8% |
+| Resume after 7 of 15 commitments, relative to a restart | 96% | 93% | 92% |
+| Resume after 11 of 15 | 49% | 47% | 45% |
+| Resume after all 15 | 23% | 25% | 27% |
 
-At these sizes a resume from an early checkpoint is no faster than a restart. See
+Before the quotient is computed, a resume is no faster than a restart. See
 [docs/resume.md](docs/resume.md) for the design, the tests and the limits.
 
 ## Roadmap
@@ -46,7 +48,8 @@ At these sizes a resume from an early checkpoint is no faster than a restart. Se
 - [x] Proofs independent of the thread count
 - [x] Position-indexed derivation for every blinding site
 - [x] Checkpoints and resume that skip finished commitments
-- [ ] Encrypted cache for the quotient, to save more than the commitments
+- [x] Encrypted cache for the quotient
+- [ ] Savings for interruptions in the first half
 - [ ] Resume in streaming mode
 - [ ] Same proof across in-memory and streaming modes, and across x86-64 and ARM64
 - [ ] TLA+ model of the checkpoint state machine
@@ -68,7 +71,7 @@ cargo run --release -p reprove-halo2 --bin resume -- 16 8 /tmp/job.ckpt
 | Path | Contents |
 |---|---|
 | `crates/reprove-rand` | Job key and position-indexed randomness |
-| `crates/reprove-checkpoint` | Checkpoint format, authentication and atomic writes |
+| `crates/reprove-checkpoint` | Checkpoint format, encrypted cache and atomic writes |
 | `crates/reprove-halo2` | Resumable MSM engine, test circuit and experiments |
 | `halo2` | PSE halo2 with snark-stream's streaming changes, plus the patch below |
 | `halo2-stream` | Streaming support from snark-stream |

@@ -12,6 +12,9 @@
 //! ```
 //! Integers are little-endian.
 
+mod sealed;
+pub use sealed::{Sealed, Unsealed};
+
 use std::{
     ffi::OsString,
     fmt,
@@ -119,28 +122,7 @@ impl Checkpoint {
 
     /// Replaces the file atomically: a crash leaves the previous checkpoint or this one.
     pub fn save(&self) -> io::Result<()> {
-        // Unique, so that two runs of the same job never write to one temporary file.
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let tmp = with_suffix(&self.path, &format!(".tmp.{}.{nanos}", process::id()));
-        let written = File::create_new(&tmp)
-            .and_then(|mut file| {
-                file.write_all(&self.encode())?;
-                file.sync_all()
-            })
-            .and_then(|()| fs::rename(&tmp, &self.path));
-        if written.is_err() {
-            let _ = fs::remove_file(&tmp);
-            return written;
-        }
-        // Make the rename itself durable.
-        #[cfg(unix)]
-        {
-            let dir = self.path.parent().filter(|p| !p.as_os_str().is_empty());
-            File::open(dir.unwrap_or(Path::new(".")))?.sync_all()?;
-        }
-        Ok(())
+        write_atomic(&self.path, &self.encode())
     }
 
     fn mac(&self, data: &[u8]) -> blake2b_simd::Hash {
@@ -203,6 +185,31 @@ impl Checkpoint {
         }
         Ok(entries)
     }
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    // Unique, so that two runs of the same job never write to one temporary file.
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let tmp = with_suffix(path, &format!(".tmp.{}.{nanos}", process::id()));
+    let written = File::create_new(&tmp)
+        .and_then(|mut file| {
+            file.write_all(bytes)?;
+            file.sync_all()
+        })
+        .and_then(|()| fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+        return written;
+    }
+    // Make the rename itself durable.
+    #[cfg(unix)]
+    {
+        let dir = path.parent().filter(|p| !p.as_os_str().is_empty());
+        File::open(dir.unwrap_or(Path::new(".")))?.sync_all()?;
+    }
+    Ok(())
 }
 
 fn with_suffix(path: &Path, suffix: &str) -> PathBuf {

@@ -558,15 +558,55 @@ impl<
         // h *only* via the disk-backed path (the in-core evaluate_h is skipped
         // entirely, so the prover's peak RSS reflects the out-of-core quotient). The
         // result is byte-identical, so the proof still verifies.
-        let h_poly = if std::env::var("SS_OOC_REPLACE").is_ok() {
-            let tile: usize = std::env::var("SS_OOC_TILE")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(1 << 12);
-            let dir = std::env::var("SS_OOC_DIR").unwrap_or_else(|_| "/var/tmp".to_string());
-            self.pk
-                .ev
-                .evaluate_h_ooc_disk(
+        let mut compute_h = || {
+            let h_poly = if std::env::var("SS_OOC_REPLACE").is_ok() {
+                let tile: usize = std::env::var("SS_OOC_TILE")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(1 << 12);
+                let dir = std::env::var("SS_OOC_DIR").unwrap_or_else(|_| "/var/tmp".to_string());
+                self.pk
+                    .ev
+                    .evaluate_h_ooc_disk(
+                        self.pk,
+                        &advice_slices,
+                        &instance_slices,
+                        &challenges,
+                        *y,
+                        *beta,
+                        *gamma,
+                        *theta,
+                        &lookups_committed,
+                        &shuffles_committed,
+                        &permutations_committed,
+                        tile,
+                        std::path::Path::new(&dir),
+                    )
+                    .expect("evaluate_h_ooc_disk")
+            } else {
+                self.pk.ev.evaluate_h(
+                    self.pk,
+                    &advice_slices,
+                    &instance_slices,
+                    &challenges,
+                    *y,
+                    *beta,
+                    *gamma,
+                    *theta,
+                    &lookups_committed,
+                    &shuffles_committed,
+                    &permutations_committed,
+                )
+            };
+
+            // snark-stream: recompute the quotient out-of-core (tiled, windowed
+            // cosets, gate evaluator reused unchanged) and assert it is byte-identical.
+            if std::env::var("SS_CHECK_OOC_H").is_ok() {
+                let tile: usize = std::env::var("SS_OOC_TILE")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(1 << 12);
+                let h_ooc = self.pk.ev.evaluate_h_ooc(
                     self.pk,
                     &advice_slices,
                     &instance_slices,
@@ -579,98 +619,63 @@ impl<
                     &shuffles_committed,
                     &permutations_committed,
                     tile,
-                    std::path::Path::new(&dir),
-                )
-                .expect("evaluate_h_ooc_disk")
-        } else {
-            self.pk.ev.evaluate_h(
-                self.pk,
-                &advice_slices,
-                &instance_slices,
-                &challenges,
-                *y,
-                *beta,
-                *gamma,
-                *theta,
-                &lookups_committed,
-                &shuffles_committed,
-                &permutations_committed,
-            )
-        };
-
-        // snark-stream: recompute the quotient out-of-core (tiled, windowed
-        // cosets, gate evaluator reused unchanged) and assert it is byte-identical.
-        if std::env::var("SS_CHECK_OOC_H").is_ok() {
-            let tile: usize = std::env::var("SS_OOC_TILE")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(1 << 12);
-            let h_ooc = self.pk.ev.evaluate_h_ooc(
-                self.pk,
-                &advice_slices,
-                &instance_slices,
-                &challenges,
-                *y,
-                *beta,
-                *gamma,
-                *theta,
-                &lookups_committed,
-                &shuffles_committed,
-                &permutations_committed,
-                tile,
-            );
-            assert_eq!(
-                h_poly.values, h_ooc.values,
-                "SS_CHECK_OOC_H: evaluate_h_ooc != evaluate_h"
-            );
-            eprintln!(
+                );
+                assert_eq!(
+                    h_poly.values, h_ooc.values,
+                    "SS_CHECK_OOC_H: evaluate_h_ooc != evaluate_h"
+                );
+                eprintln!(
                 "SS_CHECK_OOC_H: out-of-core quotient == in-core, {} extended values, tile={tile}",
                 h_poly.values.len()
             );
-        }
+            }
 
-        // snark-stream aggregate-RAM: recompute the quotient with the fresh cosets
-        // spilled to disk and read back a window per tile, and the accumulator
-        // streamed to disk — never the whole extended domain resident at once — and
-        // assert it is byte-identical to the in-core one.
-        if std::env::var("SS_CHECK_OOC_DISK").is_ok() {
-            let tile: usize = std::env::var("SS_OOC_TILE")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(1 << 12);
-            let dir = std::env::var("SS_OOC_DIR").unwrap_or_else(|_| "/var/tmp".to_string());
-            let h_disk = self
-                .pk
-                .ev
-                .evaluate_h_ooc_disk(
-                    self.pk,
-                    &advice_slices,
-                    &instance_slices,
-                    &challenges,
-                    *y,
-                    *beta,
-                    *gamma,
-                    *theta,
-                    &lookups_committed,
-                    &shuffles_committed,
-                    &permutations_committed,
-                    tile,
-                    std::path::Path::new(&dir),
-                )
-                .expect("evaluate_h_ooc_disk");
-            assert_eq!(
-                h_poly.values, h_disk.values,
-                "SS_CHECK_OOC_DISK: evaluate_h_ooc_disk != evaluate_h"
-            );
-            eprintln!(
+            // snark-stream aggregate-RAM: recompute the quotient with the fresh cosets
+            // spilled to disk and read back a window per tile, and the accumulator
+            // streamed to disk — never the whole extended domain resident at once — and
+            // assert it is byte-identical to the in-core one.
+            if std::env::var("SS_CHECK_OOC_DISK").is_ok() {
+                let tile: usize = std::env::var("SS_OOC_TILE")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(1 << 12);
+                let dir = std::env::var("SS_OOC_DIR").unwrap_or_else(|_| "/var/tmp".to_string());
+                let h_disk = self
+                    .pk
+                    .ev
+                    .evaluate_h_ooc_disk(
+                        self.pk,
+                        &advice_slices,
+                        &instance_slices,
+                        &challenges,
+                        *y,
+                        *beta,
+                        *gamma,
+                        *theta,
+                        &lookups_committed,
+                        &shuffles_committed,
+                        &permutations_committed,
+                        tile,
+                        std::path::Path::new(&dir),
+                    )
+                    .expect("evaluate_h_ooc_disk");
+                assert_eq!(
+                    h_poly.values, h_disk.values,
+                    "SS_CHECK_OOC_DISK: evaluate_h_ooc_disk != evaluate_h"
+                );
+                eprintln!(
                 "SS_CHECK_OOC_DISK: disk-backed quotient == in-core, {} extended values, tile={tile}",
                 h_poly.values.len()
             );
-        }
+            }
+
+            vanishing::prover::quotient_coeffs(&self.pk.vk.domain, h_poly)
+        };
+        let h_coeffs = self.engine.msm_backend.cached(&mut compute_h);
 
         // 8. Construct the vanishing argument's h(X) commitments --------------------------------------
         // [TRANSCRIPT-14]
-        let vanishing = self.gen_constructed_vanishing(vanishing_committed, h_poly)?;
+        let vanishing = self.gen_constructed_vanishing(vanishing_committed, h_coeffs)?;
 
         // 9. Compute x  --------------------------------------------------------------------------------
         // [TRANSCRIPT-15]
@@ -980,10 +985,7 @@ impl<
     fn gen_constructed_vanishing(
         &mut self,
         vanishing: vanishing::prover::Committed<Scheme::Curve>,
-        h_poly: Polynomial<
-            <<Scheme as CommitmentScheme>::Curve as CurveAffine>::ScalarExt,
-            crate::poly::ExtendedLagrangeCoeff,
-        >,
+        h_coeffs: Vec<Scheme::Scalar>,
     ) -> Result<vanishing::prover::Constructed<Scheme::Curve>, Error>
     where
         Scheme::Scalar: WithSmallOrderMulGroup<3> + FromUniformBytes<64>,
@@ -992,7 +994,7 @@ impl<
             &self.engine,
             self.params,
             &self.pk.vk.domain,
-            h_poly,
+            h_coeffs,
             &self.rand,
             self.transcript,
         )?;

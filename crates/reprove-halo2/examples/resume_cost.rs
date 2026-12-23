@@ -29,18 +29,24 @@ fn main() -> std::io::Result<()> {
 
     for k in ks {
         let job = Job::new(k, [42; 32]);
-        let mut files: Vec<Vec<u8>> = Vec::new();
-        job.prove_resumable(threads, &path, |_| files.push(fs::read(&path).unwrap()))?;
+        let cache = job.quotient_path(&path);
+        // The checkpoint after each commitment, and whether the quotient was saved by then.
+        let mut files: Vec<(Vec<u8>, bool)> = Vec::new();
+        job.prove_resumable(threads, &path, |_| {
+            files.push((fs::read(&path).unwrap(), cache.exists()))
+        })?;
         let total = files.len();
+        let quotient = fs::read(&cache)?;
 
         let plain = median_ms(|| drop(job.prove(threads)));
         let saving = median_ms(|| {
-            fs::remove_file(&path).unwrap();
+            job.discard_checkpoint(&path).unwrap();
             job.prove_resumable(threads, &path, |_| {}).unwrap();
         });
         println!(
-            "k={k}, {threads} threads, {total} commitments, checkpoint {} bytes",
-            files[total - 1].len()
+            "k={k}, {threads} threads, {total} commitments, checkpoint {} bytes, quotient {:.1} MB",
+            files[total - 1].0.len(),
+            quotient.len() as f64 / 1e6
         );
         println!("  no checkpoint          {plain:8.0} ms");
         println!(
@@ -48,14 +54,20 @@ fn main() -> std::io::Result<()> {
             (saving / plain - 1.0) * 100.0
         );
         for done in [total / 4, total / 2, total * 3 / 4, total] {
+            let (checkpoint, has_quotient) = &files[done - 1];
             let ms = median_ms(|| {
-                fs::write(&path, &files[done - 1]).unwrap();
+                job.discard_checkpoint(&path).unwrap();
+                fs::write(&path, checkpoint).unwrap();
+                if *has_quotient {
+                    fs::write(&cache, &quotient).unwrap();
+                }
                 let run = job.prove_resumable(threads, &path, |_| {}).unwrap();
-                assert_eq!(run.reused, done);
+                assert_eq!((run.reused, run.quotient_reused), (done, *has_quotient));
             });
             println!(
-                "  resume from {done:2}/{total}      {ms:8.0} ms  ({:.0}% of a restart)",
-                ms / plain * 100.0
+                "  resume from {done:2}/{total}      {ms:8.0} ms  ({:.0}% of a restart){}",
+                ms / plain * 100.0,
+                if *has_quotient { "  with quotient" } else { "" }
             );
         }
     }
