@@ -7,9 +7,9 @@ different thread count or memory mode, and still produce a byte-identical proof.
 randomness is never stored: it is re-derived from a secret seed. The protocol, the proof format
 and the verifier stay unchanged.
 
-> **Status: early research prototype.** Resume works for the in-memory KZG prover, but only saves
-> time for interruptions in roughly the last third of the run. The code has not been audited. Do not use
-> it in production.
+> **Status: early research prototype.** Resume works for the in-memory KZG prover, but saves
+> little for interruptions in roughly the first third of the run. The code has not been audited. Do
+> not use it in production.
 
 ## What works today
 

@@ -64,7 +64,9 @@ impl Grain {
         let mut state = [false; 80];
         state.iter_mut().zip(bits).for_each(|(s, b)| *s = b);
         let mut grain = Self(state);
-        (0..160).for_each(|_| drop(grain.step()));
+        for _ in 0..160 {
+            grain.step();
+        }
         grain
     }
 
