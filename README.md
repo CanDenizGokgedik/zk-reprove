@@ -57,7 +57,7 @@ Savings before the quotient are limited, because only the commitments are skippe
 - [x] Resume in the middle of the quotient
 - [x] Resume with the SRS streamed from disk, and across in-memory and streaming modes
 - [x] Same proof on x86-64 and ARM64, checked in CI on two small circuits
-- [ ] Resume on a different architecture than the one that was interrupted
+- [x] Resume on the other architecture, from every save, in both directions (checked in CI)
 - [ ] TLA+ model of the checkpoint state machine
 - [ ] Cost measurements on realistic circuits
 
