@@ -86,17 +86,20 @@ Parantez içindeki değer, kesintinin sürenin yaklaşık yüzde kaçında oldu�
 20 seviyeli ağaçta toplu üyelik: gizli kimlikler ve yollar, tek açık kök. Hash, circomlib ile aynı parametreli
 Poseidon (BN254, 8 + 57 tur); yayımlanmış test vektörüyle doğrulandı. 12 commitment, 5 quotient parçası var.
 
-| | k = 14 | k = 16 | k = 18 |
-|---|---|---|---|
-| Üyelik sayısı | 11 | 46 | 186 |
-| Quotient dosyaları, toplam | 2,6 MB | 10,5 MB | 41,9 MB |
-| Checkpoint'siz | 463 ms | 1683 ms | 6413 ms |
-| Checkpoint yazarak | +%28 | +%12 | +%8 |
-| Quotient başlamadan (%33) | %94 | %82 | %80 |
-| 1/5 parça hazır (%40) | %88 | %77 | %76 |
-| 2/5 parça hazır (%45) | %82 | %71 | %69 |
-| 5/5 parça hazır (%60-65) | %63 | %54 | %51 |
-| En sonda | %17 | %18 | %19 |
+| | k = 14 | k = 16 | k = 18 | k = 20 |
+|---|---|---|---|---|
+| Üyelik sayısı | 11 | 46 | 186 | 745 |
+| Quotient dosyaları, toplam | 2,6 MB | 10,5 MB | 41,9 MB | 167,8 MB |
+| Checkpoint'siz | 463 ms | 1683 ms | 6413 ms | 32127 ms |
+| Checkpoint yazarak | +%28 | +%12 | +%8 | +%9 |
+| Quotient başlamadan (%30-33) | %94 | %82 | %80 | %90 |
+| 1/5 parça hazır (%40) | %88 | %77 | %76 | %93 |
+| 2/5 parça hazır (%45) | %82 | %71 | %69 | %78 |
+| 5/5 parça hazır (%60-68) | %63 | %54 | %51 | %52 |
+| En sonda | %17 | %18 | %19 | %19 |
+
+k = 20 ölçümü gürültülü: iş yaklaşık 4,6 GB bellek kullanıyor ve ölçüm sırasında 16 GB'lık makinede takas (swap) alanı
+büyüdü. 1/5 parçanın 0/5'ten yavaş görünmesi de bunu gösteriyor.
 
 ### Yapay test devresi
 
@@ -138,7 +141,7 @@ daha pahalı olduğu için hepsini atlamak da daha çok kazandırıyor.
 - **Quotient bittikten sonraki yüzdeler önceki sürümden biraz yüksek** (Merkle, k = 18: quotient bitince %39 yerine
   %51, en sonda %16 yerine %19). İki ölçüm ayrı oturumlarda alındı ve quotient sonrası kesinti noktaları birebir aynı
   değil (6/12 ve 5/12 commitment); farkın nedeni ayrıştırılmadı.
-- **Ek yükün payı k büyüdükçe azalıyor.** k > 18 ölçülmedi.
+- **Ek yük k = 18 ve 20'de %8-9.** Küçük işlerde payı daha büyük.
 
 ### Parçalı hesabın proof süresine etkisi
 
@@ -156,8 +159,8 @@ cargo run --release -p reprove-halo2 --example resume_cost merkle 14 16 18
 
 ## Sınırlar
 
-- Streaming SRS yalnızca küçük devrelerde (testler k = 8 ve 11, ölçüm k = 14 ve 16) denendi. Bellek tüketimi
-  ölçülmedi.
+- Streaming SRS yalnızca küçük devrelerde (testler k = 8 ve 11, süre ölçümü k = 14 ve 16) denendi; bellek
+  kazancı yalnızca %3-5 ([memory.md](memory.md)).
 - SRS dosyalarının içeriği denetlenmiyor. Bozuk bir dosyayla hesaplanan commitment checkpoint'e de girer ve etiketi
   tutar; çıkan proof doğrulanmaz. Böyle bir durumda checkpoint silinip iş baştan başlatılmalı.
 - snark-stream'in `SS_OOC_REPLACE` quotient yolu kullanılırsa quotient parçaları saklanmaz ve ara değerler diske

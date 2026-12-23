@@ -59,7 +59,9 @@ Savings before the quotient are limited, because only the commitments are skippe
 - [x] Same proof on x86-64 and ARM64, checked in CI on two small circuits
 - [x] Resume on the other architecture, from every save, in both directions (checked in CI)
 - [ ] TLA+ model of the checkpoint state machine
-- [ ] Cost measurements on realistic circuits
+- [x] Time and memory measurements up to k = 20 ([docs/memory.md](docs/memory.md))
+- [ ] Less memory: compute the proving key's extended cosets on demand (about 80% of the memory held
+  before proving a Merkle batch; streaming the SRS alone saves only 3-5% of the peak)
 
 ## Usage
 
