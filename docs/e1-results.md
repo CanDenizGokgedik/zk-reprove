@@ -13,7 +13,7 @@ Doğrulama, fork'un değiştirilmemiş verifier koduyla yapıldı. `e1_threads` 
 
 Yeni hash'ler stok hash'lerin hiçbirine eşit değil ve olmaları da beklenmiyor: aynı seed'den farklı bir türetme yapılıyor.
 
-**Gösterilmeyenler:** x86-64 (E4), streaming (E3), resume (E2, E5-E7), gerçekçi devreler, k > 12 ve maliyet. Çok devreli proof yalnızca k = 8'de, 2 devre ve 1/8 thread ile denendi.
+**Gösterilmeyenler:** x86-64 (E4), streaming (E3), gerçekçi devreler, k > 12 ve maliyet. Çok devreli proof yalnızca k = 8'de, 2 devre ve 1/8 thread ile denendi.
 Süreler kontrollü ölçülmedi.
 
 ```bash

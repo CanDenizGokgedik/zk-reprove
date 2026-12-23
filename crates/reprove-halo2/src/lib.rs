@@ -1,13 +1,19 @@
 //! Experiment harness: one circuit that exercises every blinding site of the prover,
 //! proved from a fixed job key under a chosen thread count.
 
+pub mod resume;
+
 use blake2b_simd::Params as Blake2b;
+use halo2_middleware::zal::{
+    impls::{H2cEngine, PlonkEngineConfig},
+    traits::MsmAccel,
+};
 use halo2_proofs::{
     circuit::{Layouter, SimpleFloorPlanner, Value},
     plonk::{
-        create_proof, keygen_pk, keygen_vk, verify_proof_multi, Advice, Challenge, Circuit, Column,
-        ConstraintSystem, ErrorFront, FirstPhase, Instance, ProvingKey, SecondPhase, Selector,
-        TableColumn,
+        create_proof_with_engine, keygen_pk, keygen_vk, verify_proof_multi, Advice, Challenge,
+        Circuit, Column, ConstraintSystem, ErrorFront, FirstPhase, Instance, ProvingKey,
+        SecondPhase, Selector, TableColumn,
     },
     poly::{
         commitment::Params,
@@ -27,7 +33,10 @@ use halo2curves::{
     ff::PrimeField,
 };
 use rand_core::RngCore;
+use reprove_checkpoint::{Checkpoint, Keys, Rejection};
 use reprove_rand::{RandomnessSource, Seed};
+use resume::ResumableMsm;
+use std::{io, path::Path};
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -208,13 +217,68 @@ impl Job {
 
     /// As [`Self::prove`], with the caller's RNG in place of the job key.
     pub fn prove_with_rng(&self, threads: usize, rng: impl RngCore + Send) -> Vec<u8> {
+        self.prove_with_engine(threads, rng, H2cEngine::new())
+    }
+
+    /// Proves while keeping a checkpoint at `path`, continuing from it if it is usable.
+    /// `on_save(n)` runs after the checkpoint holding `n` commitments is on disk.
+    pub fn prove_resumable(
+        &self,
+        threads: usize,
+        path: &Path,
+        on_save: impl FnMut(usize) + Send,
+    ) -> io::Result<Resumed> {
+        let source = self.source();
+        let (checkpoint, rejection) = Checkpoint::open(
+            path,
+            Keys {
+                job_id: source.subkey("job-id"),
+                mac: source.subkey("checkpoint-mac"),
+            },
+        )?;
+        let engine = ResumableMsm::new(
+            H2cEngine::new(),
+            checkpoint,
+            source.subkey("commitment-tag"),
+            on_save,
+        );
+        let proof = self.prove_with_engine(threads, source.sequential_rng(), &engine);
+        let stats = engine.into_stats();
+        Ok(Resumed {
+            proof,
+            rejection,
+            reused: stats.reused,
+            computed: stats.computed,
+            save_error: stats.save_error,
+        })
+    }
+
+    fn prove_with_engine(
+        &self,
+        threads: usize,
+        rng: impl RngCore + Send,
+        msm: impl MsmAccel<G1Affine> + Send,
+    ) -> Vec<u8> {
+        let engine = PlonkEngineConfig::new()
+            .set_curve::<G1Affine>()
+            .set_msm(msm)
+            .build();
         rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .build()
             .expect("thread pool")
             .install(|| {
                 let mut transcript = Blake2bWrite::<_, G1Affine, Challenge255<_>>::init(vec![]);
-                create_proof::<KZGCommitmentScheme<Bn256>, ProverSHPLONK<'_, Bn256>, _, _, _, _>(
+                create_proof_with_engine::<
+                    KZGCommitmentScheme<Bn256>,
+                    ProverSHPLONK<'_, Bn256>,
+                    _,
+                    _,
+                    _,
+                    _,
+                    _,
+                >(
+                    engine,
                     &self.params,
                     &self.pk,
                     &self.circuits,
@@ -252,6 +316,19 @@ impl Job {
             &mut transcript,
         )
     }
+}
+
+/// Result of [`Job::prove_resumable`].
+pub struct Resumed {
+    pub proof: Vec<u8>,
+    /// Why an existing checkpoint was not used, if there was one.
+    pub rejection: Option<Rejection>,
+    /// Commitments taken from the checkpoint.
+    pub reused: usize,
+    /// Commitments computed in this run.
+    pub computed: usize,
+    /// First failure to write the checkpoint. The proof itself is unaffected.
+    pub save_error: Option<io::Error>,
 }
 
 fn digest(data: &[u8]) -> [u8; 32] {

@@ -18,6 +18,7 @@ use zeroize::Zeroizing;
 pub const SCHEME_VERSION: u32 = 2;
 
 const PERSONAL: &[u8; 16] = b"ReProve-job-key\0";
+const SUBKEY_PERSONAL: &[u8; 16] = b"ReProve-subkey\0\0";
 
 /// 32-bit ChaCha words per field element (64 bytes, exactly one ChaCha block).
 const WORDS_PER_ELEMENT: u128 = 16;
@@ -186,6 +187,16 @@ impl RandomnessSource {
     /// as the consumer draws in a fixed order.
     pub fn sequential_rng(&self) -> ChaCha20Rng {
         self.rng_at(Label::new(BlindKind::SequentialRng, 0, 0), 0)
+    }
+
+    /// An independent key for a use other than blinding, such as authenticating checkpoints.
+    pub fn subkey(&self, purpose: &str) -> [u8; 32] {
+        let hash = blake2b_simd::Params::new()
+            .hash_length(32)
+            .personal(SUBKEY_PERSONAL)
+            .key(&self.key[..])
+            .hash(purpose.as_bytes());
+        hash.as_bytes().try_into().expect("32-byte hash")
     }
 
     fn rng_at(&self, label: Label, index: u64) -> ChaCha20Rng {
