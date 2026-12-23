@@ -50,11 +50,20 @@ fn checkpoints(job: &Job) -> (Vec<u8>, Vec<Vec<u8>>) {
     (proof, files)
 }
 
-/// E1 + E2: interrupt after any save, resume with another thread count.
-fn resume_after_every_save<C: Workload>(job: ProvingJob<C>) {
+/// Smaller than the SRS, and does not divide it.
+const BLOCK: usize = 100;
+
+fn streamed<C: Workload>(mut job: ProvingJob<C>) -> (ProvingJob<C>, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    job.stream_srs(dir.path(), BLOCK).unwrap();
+    (job, dir)
+}
+
+/// E1 + E2: interrupt `first` after any save, and let `job` resume with another thread count.
+fn resume_after_every_save<C: Workload>(first: &ProvingJob<C>, job: &ProvingJob<C>) {
     let reference = job.prove(3);
     assert!(job.verify(&reference));
-    let (proof, all) = snapshots(&job);
+    let (proof, all) = snapshots(first);
     assert!(proof == reference, "checkpointing changed the proof");
 
     let (mut commitments, mut parts) = (0, 0);
@@ -87,12 +96,46 @@ fn resume_after_every_save<C: Workload>(job: ProvingJob<C>) {
 
 #[test]
 fn resume_after_every_save_gives_the_reference_proof() {
-    resume_after_every_save(Job::new(K, SEED));
+    let job = Job::new(K, SEED);
+    resume_after_every_save(&job, &job);
 }
 
 #[test]
 fn resume_after_every_save_gives_the_reference_proof_for_merkle() {
-    resume_after_every_save(MerkleJob::new(MIN_K, SEED));
+    let job = MerkleJob::new(MIN_K, SEED);
+    resume_after_every_save(&job, &job);
+}
+
+/// E3: the SRS may be streamed before the interruption, after it, or both.
+#[test]
+fn resume_works_across_memory_and_streaming_modes() {
+    let in_memory = Job::new(K, SEED);
+    let (streaming, _srs) = streamed(Job::new(K, SEED));
+    assert!(in_memory.prove(2) == streaming.prove(2));
+    resume_after_every_save(&in_memory, &streaming);
+    resume_after_every_save(&streaming, &in_memory);
+    resume_after_every_save(&streaming, &streaming);
+}
+
+#[test]
+fn resume_works_across_memory_and_streaming_modes_for_merkle() {
+    let in_memory = MerkleJob::new(MIN_K, SEED);
+    let (streaming, _srs) = streamed(MerkleJob::new(MIN_K, SEED));
+    resume_after_every_save(&in_memory, &streaming);
+    resume_after_every_save(&streaming, &in_memory);
+}
+
+/// Saved commitments are not recomputed in streaming mode: the SRS is not even read.
+#[test]
+fn complete_checkpoint_needs_no_srs() {
+    let (job, srs) = streamed(Job::new(K, SEED));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("job.ckpt");
+    let first = job.prove_resumable(2, &path, |_| {}).unwrap();
+    srs.close().unwrap();
+    let run = job.prove_resumable(2, &path, |_| {}).unwrap();
+    assert!(run.proof == first.proof);
+    assert_eq!((run.reused, run.computed), (first.computed, 0));
 }
 
 /// The quotient is reused once it exists, and damage to its file only costs time.
@@ -205,10 +248,12 @@ fn proving_survives_a_failing_disk() {
     assert!(run.proof == job.prove(2));
 }
 
-/// E7: SIGKILL a real process again and again, at varying distances from a write.
+/// E7: SIGKILL a real process again and again, at varying distances from a write. Every other
+/// process streams the SRS.
 #[test]
 fn killed_process_resumes_to_the_reference_proof() {
     let dir = tempfile::tempdir().unwrap();
+    let srs = tempfile::tempdir().unwrap();
     let path = dir.path().join("job.ckpt");
     let reference = proof_hash(&Job::new(K, SEED).prove(1));
     let start = Instant::now();
@@ -219,6 +264,7 @@ fn killed_process_resumes_to_the_reference_proof() {
         let mut child = Command::new(env!("CARGO_BIN_EXE_resume"))
             .args([&K.to_string(), &threads])
             .arg(&path)
+            .args((kills % 2 == 1).then_some(srs.path()))
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()

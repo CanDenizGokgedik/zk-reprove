@@ -13,7 +13,9 @@ Doğrulama, fork'un değiştirilmemiş verifier koduyla yapıldı. `e1_threads` 
 
 Yeni hash'ler stok hash'lerin hiçbirine eşit değil ve olmaları da beklenmiyor: aynı seed'den farklı bir türetme yapılıyor.
 
-**Gösterilmeyenler:** x86-64 (E4), streaming (E3), k > 12 ve maliyet. Merkle üyelik devresi yalnızca k = 11'de, 1, 2, 3 ve 8 thread ile denendi (hep aynı proof). Çok devreli proof yalnızca k = 8'de, 2 devre ve 1/8 thread ile denendi.
+**x86-64 (E4):** CI, iki devrenin sabitlenmiş proof hash'ini (k = 8 ve 11) Linux x86-64 ve ARM64'te doğruluyor. Bir mimaride kesilen işi diğerinde sürdürmek henüz denenmedi.
+
+**Bu belgede gösterilmeyenler:** k > 12 ve maliyet. Streaming (E3) ve maliyet için: [resume.md](resume.md). Merkle üyelik devresi yalnızca k = 11'de, 1, 2, 3 ve 8 thread ile denendi (hep aynı proof). Çok devreli proof yalnızca k = 8'de, 2 devre ve 1/8 thread ile denendi.
 Süreler kontrollü ölçülmedi.
 
 ```bash

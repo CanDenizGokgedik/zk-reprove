@@ -13,6 +13,13 @@ indeksli olduğu için n'inci çağrının girdisi aynı işin her çalışması
 Commitment'lar için halo2 prover'ında değişiklik yapılmadı. Transcript kaydına da gerek kalmadı: commitment'lar aynı olduğu
 için transcript kendiliğinden aynı çıkar.
 
+### Streaming SRS
+
+`stream_srs` SRS'i dosyalara taşır. Bu modda MSM'i motor hesaplamaz, ama her commitment için motora yine sorulur
+(`MsmAccel::commitment` kancası). Skalerler iki modda da aynı olduğu için etiketler de aynıdır: bir modda kesilen iş
+diğerinde sürdürülebilir. İş anahtarına giren SRS özeti, SRS bellekten çıkmadan önce bir kez alınır; yoksa iki mod
+farklı anahtar, dolayısıyla farklı proof üretirdi.
+
 ### Quotient, parça parça
 
 Commitment'lardan sonra en pahalı adım quotient polinomu h(X)'tir. Eskiden tek parça hesaplanıyordu ve ortasında
@@ -59,6 +66,8 @@ E1 ve E2 ayrıca Merkle devresinde k = 11'de denendi ve aynı sonucu verdi.
 | Deney | Ne denendi | Sonuç |
 |---|---|---|
 | E1 + E2 | Her commitment'tan ve her quotient parçasından sonra kesip 2, 4 veya 8 thread ile devam | Hep referans proof |
+| E3 | Her kayıttan sonra kesip bellek → streaming, streaming → bellek ve streaming → streaming devam | Referans proof |
+| Streaming | Checkpoint tamamken SRS dosyaları silindi | Referans proof; SRS hiç okunmadı |
 | E5 | Aynı dosyadan aynı anda iki devam | İki özdeş proof |
 | E6 | Başka seed, başka devre, bozuk, yeni sürüm, yarım dosya | Hepsi reddedildi, iş baştan bitti |
 | E6 | Küçük bir dosyada her byte'ı bozma ve her uzunlukta kesme | Hepsi reddedildi |
@@ -102,6 +111,23 @@ Bütün argümanları (lookup, shuffle, iki faz) içeren devre. 15 commitment, 4
 | 4/4 parça hazır (%70) | %55 |
 | En sonda | %28 |
 
+### Streaming SRS (Merkle)
+
+SRS bellekte tutulmaz, her commitment için diskten 65536 noktalık bloklarla okunur. Yüzdeler streaming modunda baştan
+başlamaya göredir.
+
+| | k = 14 | k = 16 |
+|---|---|---|
+| Checkpoint'siz | 824 ms | 2992 ms |
+| Checkpoint yazarak | +%18 | +%18 |
+| Quotient başlamadan (%35) | %80 | %80 |
+| 2/5 parça hazır (%42) | %73 | %78 |
+| 5/5 parça hazır (%52) | %63 | %71 |
+| En sonda | %9 | %10 |
+
+Aynı oturumda bellekteki SRS ile k = 16 proof'u 1769 ms sürdü; streaming yaklaşık %70 daha yavaş. Commitment'lar
+daha pahalı olduğu için hepsini atlamak da daha çok kazandırıyor.
+
 ### Yorum
 
 - **Kazanç artık quotient'in ortasında da var** ve her parçayla artıyor. Tek parça quotient'te ortadaki kesinti o
@@ -130,6 +156,11 @@ cargo run --release -p reprove-halo2 --example resume_cost merkle 14 16 18
 
 ## Sınırlar
 
-- Streaming SRS modu MSM motorunu atladığı için checkpoint'e girmiyor.
+- Streaming SRS yalnızca küçük devrelerde (testler k = 8 ve 11, ölçüm k = 14 ve 16) denendi. Bellek tüketimi
+  ölçülmedi.
+- SRS dosyalarının içeriği denetlenmiyor. Bozuk bir dosyayla hesaplanan commitment checkpoint'e de girer ve etiketi
+  tutar; çıkan proof doğrulanmaz. Böyle bir durumda checkpoint silinip iş baştan başlatılmalı.
+- snark-stream'in `SS_OOC_REPLACE` quotient yolu kullanılırsa quotient parçaları saklanmaz ve ara değerler diske
+  şifresiz yazılır. ReProve bu yolu açmaz.
 - Quotient dosyaları toplam `d * n * 32` byte tutar: Merkle devresinde k = 20 için yaklaşık 168 MB. Seed ele geçerse dosya da okunur.
 - Seed saklama ve taşıma çağıranın sorumluluğunda.

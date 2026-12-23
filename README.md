@@ -7,7 +7,7 @@ different thread count or memory mode, and still produce a byte-identical proof.
 randomness is never stored: it is re-derived from a secret seed. The protocol, the proof format
 and the verifier stay unchanged.
 
-> **Status: early research prototype.** Resume works for the in-memory KZG prover, but saves
+> **Status: early research prototype.** Resume works for the KZG prover, but saves
 > little for interruptions in roughly the first third of the run. The code has not been audited. Do
 > not use it in production.
 
@@ -55,8 +55,9 @@ Savings before the quotient are limited, because only the commitments are skippe
 - [x] Encrypted cache for the quotient
 - [x] A realistic circuit: Poseidon Merkle membership
 - [x] Resume in the middle of the quotient
-- [ ] Resume in streaming mode
-- [ ] Same proof across in-memory and streaming modes, and across x86-64 and ARM64
+- [x] Resume with the SRS streamed from disk, and across in-memory and streaming modes
+- [x] Same proof on x86-64 and ARM64, checked in CI on two small circuits
+- [ ] Resume on a different architecture than the one that was interrupted
 - [ ] TLA+ model of the checkpoint state machine
 - [ ] Cost measurements on realistic circuits
 
