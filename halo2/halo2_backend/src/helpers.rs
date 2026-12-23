@@ -1,8 +1,8 @@
-use halo2_middleware::ff::PrimeField;
+use halo2_middleware::ff::{PrimeField, WithSmallOrderMulGroup};
 use halo2curves::{serde::SerdeObject, CurveAffine};
 use std::io;
 
-use crate::poly::Polynomial;
+use crate::poly::{Coeff, EvaluationDomain, ExtendedLagrangeCoeff, Polynomial};
 
 /// This enum specifies how various types are serialized and deserialized.
 #[derive(Clone, Copy, Debug)]
@@ -113,6 +113,35 @@ pub(crate) fn read_polynomial_vec<R: io::Read, F: SerdePrimeField, B>(
     (0..len)
         .map(|_| Polynomial::<F, B>::read(reader, format))
         .collect::<io::Result<Vec<_>>>()
+}
+
+/// Reads past a vector of polynomials, holding one at a time.
+pub(crate) fn skip_polynomial_vec<R: io::Read, F: SerdePrimeField>(
+    reader: &mut R,
+    format: SerdeFormat,
+) -> io::Result<()> {
+    let mut len = [0u8; 4];
+    reader.read_exact(&mut len)?;
+    for _ in 0..u32::from_be_bytes(len) {
+        Polynomial::<F, ExtendedLagrangeCoeff>::read(reader, format)?;
+    }
+    Ok(())
+}
+
+/// Writes the values of polynomials over the extended domain, holding one at a time.
+pub(crate) fn write_extended_slice<W: io::Write, F: SerdePrimeField + WithSmallOrderMulGroup<3>>(
+    slice: &[Polynomial<F, Coeff>],
+    domain: &EvaluationDomain<F>,
+    writer: &mut W,
+    format: SerdeFormat,
+) -> io::Result<()> {
+    writer.write_all(&(slice.len() as u32).to_be_bytes())?;
+    for poly in slice {
+        domain
+            .coeff_to_extended(poly.clone())
+            .write(writer, format)?;
+    }
+    Ok(())
 }
 
 /// Writes a slice of polynomials to buffer

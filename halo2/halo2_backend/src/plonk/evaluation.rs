@@ -17,8 +17,6 @@ use halo2_middleware::circuit::Any;
 use halo2_middleware::poly::Rotation;
 
 use super::shuffle;
-use crate::multicore::{IntoParallelRefIterator, ParallelIterator};
-use std::borrow::Cow;
 
 /// Return the index in the polynomial of size `isize` after rotation `rot`.
 fn get_rotation_idx(idx: usize, rot: i32, rot_scale: i32, isize: i32) -> usize {
@@ -422,8 +420,9 @@ impl<C: CurveAffine> Evaluator<C> {
         let rot_scale = 1i32 << (domain.extended_k() - domain.k());
         let extended_omega = domain.get_extended_omega();
         let one = C::ScalarExt::ONE;
-        let fixed = &pk.fixed_cosets[..];
-        let (l0, l_last, l_active_row) = (&pk.l0, &pk.l_last, &pk.l_active_row);
+        let key = pk.values_on(None);
+        let fixed = &key.fixed[..];
+        let (l0, l_last, l_active_row) = (&key.l0, &key.l_last, &key.l_active_row);
         let p = &pk.vk.cs.permutation;
 
         // Halo must cover every rotation any term queries: the gates' own, the
@@ -578,12 +577,8 @@ impl<C: CurveAffine> Evaluator<C> {
                     let l_last_w = win(l_last, s, wl);
                     let l_active_w = win(l_active_row, s, wl);
                     let ppc_w: Vec<_> = ppc.iter().map(|c| win(c, s, wl)).collect();
-                    let perm_cosets_w: Vec<_> = pk
-                        .permutation
-                        .cosets
-                        .iter()
-                        .map(|c| win(c, s, wl))
-                        .collect();
+                    let perm_cosets_w: Vec<_> =
+                        key.permutation.iter().map(|c| win(c, s, wl)).collect();
                     let first = ppc_w.first().unwrap();
                     let last = ppc_w.last().unwrap();
 
@@ -787,8 +782,9 @@ impl<C: CurveAffine> Evaluator<C> {
         let rot_scale = 1i32 << (domain.extended_k() - domain.k());
         let extended_omega = domain.get_extended_omega();
         let one = C::ScalarExt::ONE;
-        let fixed = &pk.fixed_cosets[..];
-        let (l0, l_last, l_active_row) = (&pk.l0, &pk.l_last, &pk.l_active_row);
+        let key = pk.values_on(None);
+        let fixed = &key.fixed[..];
+        let (l0, l_last, l_active_row) = (&key.l0, &key.l_last, &key.l_active_row);
         let p = &pk.vk.cs.permutation;
 
         let has_perm = permutations.iter().any(|perm| !perm.sets.is_empty());
@@ -1013,12 +1009,8 @@ impl<C: CurveAffine> Evaluator<C> {
                         .iter()
                         .map(|c| dwin(c, s, wl))
                         .collect::<std::io::Result<_>>()?;
-                    let perm_cosets_w: Vec<_> = pk
-                        .permutation
-                        .cosets
-                        .iter()
-                        .map(|c| win(c, s, wl))
-                        .collect();
+                    let perm_cosets_w: Vec<_> =
+                        key.permutation.iter().map(|c| win(c, s, wl)).collect();
                     let first = ppc_w.first().unwrap();
                     let last = ppc_w.last().unwrap();
 
@@ -1319,32 +1311,10 @@ impl<C: CurveAffine> Evaluator<C> {
         };
         let isize = size as i32;
 
-        // Restrict what the proving key holds over the extended domain to those points.
-        type Extended<F> = Polynomial<F, ExtendedLagrangeCoeff>;
-        let restrict = |poly: &Extended<C::ScalarExt>, part: usize| Polynomial {
-            values: poly[part..]
-                .iter()
-                .step_by(domain.num_parts())
-                .copied()
-                .collect(),
-            _marker: std::marker::PhantomData,
-        };
-        let restrict_one = |poly| match part {
-            None => Cow::Borrowed(poly),
-            Some(part) => Cow::Owned(restrict(poly, part)),
-        };
-        let restrict_all = |polys| match part {
-            None => Cow::Borrowed(polys),
-            Some(part) => {
-                let polys: &[Extended<C::ScalarExt>] = polys;
-                Cow::Owned(polys.par_iter().map(|poly| restrict(poly, part)).collect())
-            }
-        };
-        let fixed = &*restrict_all(&pk.fixed_cosets[..]);
-        let permutation_cosets = &*restrict_all(&pk.permutation.cosets[..]);
-        let l0 = &*restrict_one(&pk.l0);
-        let l_last = &*restrict_one(&pk.l_last);
-        let l_active_row = &*restrict_one(&pk.l_active_row);
+        let key = pk.values_on(part);
+        let fixed = &key.fixed[..];
+        let permutation_cosets = &key.permutation[..];
+        let (l0, l_last, l_active_row) = (&key.l0, &key.l_last, &key.l_active_row);
         let to_points = |poly: &Polynomial<C::ScalarExt, Coeff>| match part {
             None => domain.coeff_to_extended(poly.clone()),
             Some(part) => domain.coeff_to_part(poly.clone(), part),
