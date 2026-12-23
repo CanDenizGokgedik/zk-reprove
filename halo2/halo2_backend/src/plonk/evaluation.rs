@@ -754,9 +754,8 @@ impl<C: CurveAffine> Evaluator<C> {
     /// `values` accumulator is streamed to disk a tile at a time. So in-core
     /// `evaluate_h` holds every fresh coset *plus* the whole accumulator resident at
     /// once (≈ `n_cosets · 2^extended_k`), whereas this holds at most one coset during
-    /// the spill phase and `O(tile)` during the evaluation. The proving-key cosets
-    /// (`fixed_cosets`, `l0/l_last/l_active`, `permutation.cosets`) are read from the
-    /// already-resident `pk` — they are the shared baseline, not a fresh allocation.
+    /// the spill phase and `O(tile)` during the evaluation. The proving key's
+    /// own cosets are computed here over the whole extended domain and stay resident.
     /// Byte-for-byte identical to `evaluate_h`; scratch lives under `dir`.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::plonk) fn evaluate_h_ooc_disk(

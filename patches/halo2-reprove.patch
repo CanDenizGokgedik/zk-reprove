@@ -171,7 +171,19 @@
                              + l_active_w[idx]
                                  * (prod_w[r_next] * shuffle_value - prod_w[idx] * input_value);
                          values[s + i] = value;
-@@ -767,15 +782,20 @@
+@@ -739,9 +754,8 @@
+     /// `values` accumulator is streamed to disk a tile at a time. So in-core
+     /// `evaluate_h` holds every fresh coset *plus* the whole accumulator resident at
+     /// once (≈ `n_cosets · 2^extended_k`), whereas this holds at most one coset during
+-    /// the spill phase and `O(tile)` during the evaluation. The proving-key cosets
+-    /// (`fixed_cosets`, `l0/l_last/l_active`, `permutation.cosets`) are read from the
+-    /// already-resident `pk` — they are the shared baseline, not a fresh allocation.
++    /// the spill phase and `O(tile)` during the evaluation. The proving key's
++    /// own cosets are computed here over the whole extended domain and stay resident.
+     /// Byte-for-byte identical to `evaluate_h`; scratch lives under `dir`.
+     #[allow(clippy::too_many_arguments)]
+     pub(in crate::plonk) fn evaluate_h_ooc_disk(
+@@ -767,15 +781,20 @@
          let rot_scale = 1i32 << (domain.extended_k() - domain.k());
          let extended_omega = domain.get_extended_omega();
          let one = C::ScalarExt::ONE;
@@ -195,7 +207,7 @@
          let shuffle_rot = if has_shuffle {
              self.shuffles
                  .iter()
-@@ -890,7 +910,10 @@
+@@ -890,7 +909,10 @@
                  .enumerate()
                  .map(|(n, sh)| {
                      let path = dir.join(format!("ss_h_shp_{ii}_{n}.bin"));
@@ -207,7 +219,7 @@
                  })
                  .collect::<std::io::Result<_>>()?;
              #[allow(clippy::type_complexity)]
-@@ -902,9 +925,22 @@
+@@ -902,9 +924,22 @@
                      let pin = dir.join(format!("ss_h_lki_{ii}_{n}.bin"));
                      let pta = dir.join(format!("ss_h_lkt_{ii}_{n}.bin"));
                      Ok((
@@ -233,7 +245,7 @@
                      ))
                  })
                  .collect::<std::io::Result<_>>()?;
-@@ -916,7 +952,9 @@
+@@ -916,7 +951,9 @@
                      let path = dir.join(format!("ss_h_ppc_{ii}_{n}.bin"));
                      ReprCoset::create(
                          &path,
@@ -244,7 +256,7 @@
                      )
                  })
                  .collect::<std::io::Result<_>>()?;
-@@ -932,10 +970,14 @@
+@@ -932,10 +969,14 @@
                  let mut tv = vec![C::ScalarExt::ZERO; len];
  
                  let fixed_w: Vec<_> = fixed.iter().map(|c| win(c, s, wl)).collect();
@@ -263,7 +275,7 @@
  
                  // Custom gates.
                  let mut eval_data = self.custom_gates.instance();
-@@ -963,10 +1005,12 @@
+@@ -963,10 +1004,12 @@
                      let l0_w = win(l0, s, wl);
                      let l_last_w = win(l_last, s, wl);
                      let l_active_w = win(l_active_row, s, wl);
@@ -279,7 +291,7 @@
                      let first = ppc_w.first().unwrap();
                      let last = ppc_w.last().unwrap();
  
-@@ -1048,9 +1092,9 @@
+@@ -1048,9 +1091,9 @@
                          let a_minus_s = pin_w[idx] - ptab_w[idx];
                          let mut value = tv[i];
                          value = value * y + ((one - prod_w[idx]) * l0_w[idx]);
@@ -291,7 +303,7 @@
                              + ((prod_w[r_next] * (pin_w[idx] + beta) * (ptab_w[idx] + gamma)
                                  - prod_w[idx] * table_value)
                                  * l_active_w[idx]);
-@@ -1106,9 +1150,9 @@
+@@ -1106,9 +1149,9 @@
                          let r_next = get_rotation_idx(idx, 1, rot_scale, wl as i32);
                          let mut value = tv[i];
                          value = value * y + ((one - prod_w[idx]) * l0_w[idx]);
@@ -303,7 +315,7 @@
                              + l_active_w[idx]
                                  * (prod_w[r_next] * shuffle_value - prod_w[idx] * input_value);
                          tv[i] = value;
-@@ -1177,39 +1221,121 @@
+@@ -1177,39 +1220,121 @@
          shuffles: &[Vec<shuffle::prover::Committed<C>>],
          permutations: &[permutation::prover::Committed<C>],
      ) -> Polynomial<C::ScalarExt, ExtendedLagrangeCoeff> {
@@ -445,7 +457,7 @@
  
          if std::env::var("SS_RSS_TRACE").is_ok() {
              eprintln!(
-@@ -1268,7 +1394,7 @@
+@@ -1268,7 +1393,7 @@
                      Polynomial<C::ScalarExt, ExtendedLagrangeCoeff>,
                  > = sets
                      .iter()
@@ -454,7 +466,7 @@
                      .collect();
  
                  let first_set_permutation_product_coset =
-@@ -1277,7 +1403,7 @@
+@@ -1277,7 +1402,7 @@
  
                  // Permutation constraints
                  parallelize(&mut values, |values, start| {
@@ -463,7 +475,7 @@
                      for (i, value) in values.iter_mut().enumerate() {
                          let idx = start + i;
                          let r_next = get_rotation_idx(idx, 1, rot_scale, isize);
-@@ -1314,7 +1440,7 @@
+@@ -1314,7 +1439,7 @@
                              permutation_product_cosets
                                  .iter()
                                  .zip(p.columns.chunks(chunk_len))
@@ -472,7 +484,7 @@
                          {
                              let mut left = permutation_product_coset[r_next];
                              for (values, permutation) in columns
-@@ -1341,7 +1467,7 @@
+@@ -1341,7 +1466,7 @@
  
                              *value = *value * y + ((left - right) * l_active_row[idx]);
                          }
@@ -481,7 +493,7 @@
                      }
                  });
              }
-@@ -1351,15 +1477,9 @@
+@@ -1351,15 +1476,9 @@
                  // Polynomials required for this lookup.
                  // Calculated here so these only have to be kept in memory for the short time
                  // they are actually needed.
@@ -500,7 +512,7 @@
  
                  // Lookup constraints
                  parallelize(&mut values, |values, start| {
-@@ -1423,7 +1543,7 @@
+@@ -1423,7 +1542,7 @@
  
              // Shuffle constraints
              for (n, shuffle) in shuffles.iter().enumerate() {
