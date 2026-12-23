@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # tests/reference_proofs.rs pins proof hashes, so all platforms must produce the same bytes.
+  test:
+    name: Test (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Linux x86-64, os: ubuntu-24.04, arch: x86_64 }
+          - { name: Linux ARM64, os: ubuntu-24.04-arm, arch: aarch64 }
+          - { name: macOS ARM64, os: macos-15, arch: arm64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the architecture
+        run: test "$(uname -m)" = "${{ matrix.arch }}"
+      - name: Install the pinned toolchain
+        run: rustup toolchain install 1.90 --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo test --release --workspace --locked --features reprove-halo2/audit
+
+  halo2:
+    name: Patched halo2
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: rustup toolchain install 1.90 --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: halo2
+      # halo2/rust-toolchain asks for an older version than the one used here.
+      - run: >
+          cargo +1.90 test --release --locked -p halo2_backend -p halo2_proofs
+          --features halo2_backend/sanity-checks --lib --tests
+        working-directory: halo2
+
+  lint:
+    name: Format and lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: rustup toolchain install 1.90 --profile minimal --component rustfmt,clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # Only the crates written here; vendored code keeps its own style.
+      - run: cargo fmt --check -p reprove-rand -p reprove-checkpoint -p reprove-halo2
+      - run: >
+          cargo clippy --workspace --all-targets --locked --no-deps
+          --features reprove-halo2/audit -- -D warnings

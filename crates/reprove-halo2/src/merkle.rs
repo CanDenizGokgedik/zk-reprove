@@ -152,6 +152,7 @@ impl MerkleBatch {
                 cfg.q_partial
             };
             selector.enable(region, row)?;
+            #[allow(clippy::needless_range_loop)] // indexes the columns too
             for i in 0..WIDTH {
                 region.assign_advice(|| "state", cfg.state[i], row, || self.value(state[i]))?;
                 let constant = PARAMS.round_constants[r][i];
@@ -165,6 +166,7 @@ impl MerkleBatch {
             state = poseidon::round(r, state);
         }
         let row = offset + ROUNDS;
+        #[allow(clippy::needless_range_loop)] // indexes the columns too
         for i in 1..WIDTH {
             region.assign_advice(|| "state", cfg.state[i], row, || self.value(state[i]))?;
         }
