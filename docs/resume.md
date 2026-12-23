@@ -69,50 +69,59 @@ E1 ve E2 ayrıca Merkle devresinde k = 11'de denendi ve aynı sonucu verdi.
 
 ## Maliyet ve kazanç
 
-> **Bu tablolar tek parça quotient'li önceki sürüme ait** (`bbd65ff`). Parçalı sürümün ölçümü eklenecek.
-
 Apple M1, 8 thread, üç çalıştırmanın ortancası. "Devam" yüzdeleri checkpoint'siz baştan başlamaya göredir.
+Parantez içindeki değer, kesintinin sürenin yaklaşık yüzde kaçında olduğudur.
 
 ### Merkle üyelik devresi
 
 20 seviyeli ağaçta toplu üyelik: gizli kimlikler ve yollar, tek açık kök. Hash, circomlib ile aynı parametreli
-Poseidon (BN254, 8 + 57 tur); yayımlanmış test vektörüyle doğrulandı. 12 commitment var.
+Poseidon (BN254, 8 + 57 tur); yayımlanmış test vektörüyle doğrulandı. 12 commitment, 5 quotient parçası var.
 
 | | k = 14 | k = 16 | k = 18 |
 |---|---|---|---|
 | Üyelik sayısı | 11 | 46 | 186 |
-| Quotient dosyası | 2,6 MB | 10,5 MB | 41,9 MB |
-| Checkpoint'siz | 487 ms | 1815 ms | 7156 ms |
-| Checkpoint yazarak | +%24 | +%10 | +%7 |
-| 3/12'den devam (sürenin %16-19'unda kesinti) | %105 | %97 | %96 |
-| 6/12'den devam (sürenin %67-75'inde, quotient hazır) | %51 | %43 | %39 |
-| 9/12'den devam (sürenin %82-86'sında) | %33 | %29 | %27 |
-| 12/12'den devam (sürenin sonunda) | %15 | %15 | %16 |
-
-**Kazanç, quotient diske yazıldıktan sonra başlıyor; bu da sürenin yaklaşık %70'i.** Quotient hesabı tek parça
-olduğu için ortasında kesilirse o ana kadarki iş kaybolur. Kesinti anı rastgele dağılıyorsa işlerin çoğunda
-bugünkü resume belirgin bir süre kazandırmaz. Sıradaki iyileştirme quotient'i parça parça saklamak olmalı.
+| Quotient dosyaları, toplam | 2,6 MB | 10,5 MB | 41,9 MB |
+| Checkpoint'siz | 463 ms | 1683 ms | 6413 ms |
+| Checkpoint yazarak | +%28 | +%12 | +%8 |
+| Quotient başlamadan (%33) | %94 | %82 | %80 |
+| 1/5 parça hazır (%40) | %88 | %77 | %76 |
+| 2/5 parça hazır (%45) | %82 | %71 | %69 |
+| 5/5 parça hazır (%60-65) | %63 | %54 | %51 |
+| En sonda | %17 | %18 | %19 |
 
 ### Yapay test devresi
 
-Bütün argümanları (lookup, shuffle, iki faz) içeren devre. 15 commitment.
+Bütün argümanları (lookup, shuffle, iki faz) içeren devre. 15 commitment, 4 quotient parçası. Yalnızca k = 18
+ölçüldü: checkpoint'siz 6356 ms, checkpoint yazarak +%12, dosyalar 33,6 MB.
 
-| | k = 14 | k = 16 | k = 18 |
-|---|---|---|---|
-| Quotient dosyası | 2,1 MB | 8,4 MB | 33,6 MB |
-| Checkpoint'siz | 452 ms | 1603 ms | 6154 ms |
-| Checkpoint yazarak | +%25 | +%12 | +%8 |
-| 3/15'ten devam | %114 | %105 | %103 |
-| 7/15'ten devam | %96 | %93 | %92 |
-| 11/15'ten devam (quotient hazır) | %49 | %47 | %45 |
-| 15/15'ten devam (quotient hazır) | %23 | %25 | %27 |
+| Kesinti anı | Devam |
+|---|---|
+| Quotient başlamadan (%39) | %86 |
+| 1/4 parça hazır (%48) | %77 |
+| 2/4 parça hazır (%55) | %69 |
+| 4/4 parça hazır (%70) | %55 |
+| En sonda | %28 |
 
-Quotient yalnızca o noktada gerçekten diskte
-olacaksa kullanıldı. Önbellek eklenmeden önce 15/15'ten devam k = 14'te %43, k = 16'da %49'du.
+### Yorum
 
-- **Kazanç geç kesintide.** Quotient saklanmadan önceki kesintilerde devam etmek baştan başlamak kadar
-  sürüyor. Aşama 1-3'ün FFT'leri ve çarpım polinomları tekrarlanıyor.
+- **Kazanç artık quotient'in ortasında da var** ve her parçayla artıyor. Tek parça quotient'te ortadaki kesinti o
+  ana kadarki quotient işini kaybettiriyordu.
+- **Quotient'ten önceki kazanç sınırlı.** Atlanan yalnızca MSM'ler; FFT'ler ve çarpım polinomları tekrarlanıyor.
+  Daha erken kesintiler bu sürümde ölçülmedi. Önceki sürümde sürenin %16-19'undaki kesintide kazanç yoktu
+  (%96-105).
+- **Quotient bittikten sonraki yüzdeler önceki sürümden biraz yüksek** (Merkle, k = 18: quotient bitince %39 yerine
+  %51, en sonda %16 yerine %19). İki ölçüm ayrı oturumlarda alındı ve quotient sonrası kesinti noktaları birebir aynı
+  değil (6/12 ve 5/12 commitment); farkın nedeni ayrıştırılmadı.
 - **Ek yükün payı k büyüdükçe azalıyor.** k > 18 ölçülmedi.
+
+### Parçalı hesabın proof süresine etkisi
+
+Checkpoint'siz, 8 thread, önceki sürümle (`bbd65ff`) dönüşümlü çalıştırılarak ölçüldü:
+
+| | k = 14 | k = 16 |
+|---|---|---|
+| Merkle (8 yerine 5 coset) | %8 daha kısa | %12 daha kısa |
+| Yapay devre (ikisi de 4 coset) | %4 daha uzun | sonuç belirsiz, ölçüm gürültülü |
 
 ```bash
 cargo run --release -p reprove-halo2 --example resume_cost

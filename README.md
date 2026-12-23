@@ -32,20 +32,18 @@ A checkpoint (about 1 KB here) is written after every commitment, and the quotie
 computed in independent parts, each kept in an encrypted file. A run that is killed at any
 point, even repeatedly and with a different thread count each time, ends with the reference proof.
 
-> The figures below predate the split of the quotient into parts and will be updated.
-
 Measured on a batched Merkle membership circuit (Poseidon with circomlib's parameters, depth 20;
 11, 46 and 186 memberships), 8 threads, Apple M1. Resume times are relative to a restart.
 
 | | k = 14 | k = 16 | k = 18 |
 |---|---|---|---|
-| Overhead of writing checkpoints | +24% | +10% | +7% |
-| Interrupted 16-19% into the run | 105% | 97% | 96% |
-| Interrupted 67-75% into the run, quotient just saved | 51% | 43% | 39% |
-| Interrupted at the very end | 15% | 15% | 16% |
+| Overhead of writing checkpoints | +28% | +12% | +8% |
+| Interrupted 33% into the run, before the quotient | 94% | 82% | 80% |
+| Interrupted about 45% into the run, 2 of 5 quotient parts saved | 82% | 71% | 69% |
+| Interrupted 60-65% into the run, quotient just finished | 63% | 54% | 51% |
+| Interrupted at the very end | 17% | 18% | 19% |
 
-The savings start only once the quotient is saved, about 70% into the run. Before that, a resume
-is no faster than a restart. See
+Savings before the quotient are limited, because only the commitments are skipped there. See
 [docs/resume.md](docs/resume.md) for the design, the tests and the limits.
 
 ## Roadmap
