@@ -186,6 +186,9 @@ impl Circuit<Fr> for AllArguments {
 /// Fixed proving inputs, plus the blinding seed.
 pub struct ProvingJob<C> {
     params: ParamsKZG<Bn256>,
+    /// Digest of the whole SRS, taken while it is in memory, so that it does not depend on
+    /// whether the SRS is streamed later.
+    params_digest: [u8; 32],
     pk: ProvingKey<G1Affine>,
     circuits: Vec<C>,
     instances: Vec<Vec<Vec<Fr>>>,
@@ -207,11 +210,16 @@ impl<C: Workload> ProvingJob<C> {
     pub fn with_circuits(k: u32, seed: [u8; 32], count: usize) -> Self {
         let srs_rng = RandomnessSource::from_key([0x5a; 32]).sequential_rng();
         let params = ParamsKZG::<Bn256>::setup(k, srs_rng);
+        let mut pp = Vec::new();
+        params.write(&mut pp).expect("write to Vec");
+        let params_digest = digest(&pp);
+        drop(pp);
         let circuit = C::new(k);
         let vk = keygen_vk(&params, &circuit).expect("keygen_vk");
         let pk = keygen_pk(&params, vk, &circuit).expect("keygen_pk");
         Self {
             params,
+            params_digest,
             pk,
             instances: vec![circuit.instances(); count],
             circuits: vec![circuit; count],
@@ -219,9 +227,15 @@ impl<C: Workload> ProvingJob<C> {
         }
     }
 
+    /// Moves the SRS out of memory: writes it to files in `dir` and from then on reads it in
+    /// blocks of `block` points for each commitment. The proof stays the same, and checkpoints
+    /// work across both modes. The files must stay in place while the job is in use.
+    pub fn stream_srs(&mut self, dir: &Path, block: usize) -> io::Result<()> {
+        self.params
+            .enable_streaming(dir.join("g.srs"), dir.join("g_lagrange.srs"), block)
+    }
+
     fn source(&self) -> RandomnessSource {
-        let mut pp = Vec::new();
-        self.params.write(&mut pp).expect("write to Vec");
         let x: Vec<u8> = self
             .instances
             .iter()
@@ -235,7 +249,7 @@ impl<C: Workload> ProvingJob<C> {
             .collect();
         RandomnessSource::derive(
             &self.seed,
-            &digest(&pp),
+            &self.params_digest,
             &digest(self.pk.get_vk().transcript_repr().to_repr().as_ref()),
             &x,
             &digest(&witness),

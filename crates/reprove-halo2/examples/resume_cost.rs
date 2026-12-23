@@ -1,5 +1,5 @@
 //! What checkpointing costs and what a resume saves.
-//! Usage: `resume_cost [merkle] [k ...]` (default 14 16).
+//! Usage: `resume_cost [merkle] [stream] [k ...]` (default 14 16). `stream` reads the SRS from disk.
 //! Reports medians of three runs on all cores.
 
 use reprove_halo2::{resume::Saved, Job, MerkleJob, ProvingJob, Workload};
@@ -17,10 +17,12 @@ fn median_ms(mut run: impl FnMut()) -> f64 {
 
 fn main() -> std::io::Result<()> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
-    let merkle = args.first().is_some_and(|a| a == "merkle");
-    if merkle {
-        args.remove(0);
-    }
+    let mut flag = |name: &str| {
+        let before = args.len();
+        args.retain(|a| a != name);
+        args.len() < before
+    };
+    let (merkle, stream) = (flag("merkle"), flag("stream"));
     let mut ks: Vec<u32> = args
         .iter()
         .map(|a| a.parse().expect("k must be an integer"))
@@ -30,9 +32,9 @@ fn main() -> std::io::Result<()> {
     }
     for k in ks {
         if merkle {
-            measure(k, MerkleJob::new(k, [42; 32]))?;
+            measure(k, stream, MerkleJob::new(k, [42; 32]))?;
         } else {
-            measure(k, Job::new(k, [42; 32]))?;
+            measure(k, stream, Job::new(k, [42; 32]))?;
         }
     }
     Ok(())
@@ -46,10 +48,13 @@ struct Point {
     seconds: f64,
 }
 
-fn measure<C: Workload>(k: u32, job: ProvingJob<C>) -> std::io::Result<()> {
+fn measure<C: Workload>(k: u32, stream: bool, mut job: ProvingJob<C>) -> std::io::Result<()> {
     let threads = std::thread::available_parallelism()?.get();
     let dir = std::env::temp_dir().join(format!("reprove-cost-{}", std::process::id()));
     fs::create_dir(&dir)?;
+    if stream {
+        job.stream_srs(&dir, 1 << 16)?;
+    }
     let path = dir.join("job.ckpt");
 
     let (mut points, mut commitments, mut parts) = (Vec::<Point>::new(), 0, 0);
@@ -79,7 +84,8 @@ fn measure<C: Workload>(k: u32, job: ProvingJob<C>) -> std::io::Result<()> {
         job.discard_checkpoint(&path).unwrap();
         job.prove_resumable(threads, &path, |_| {}).unwrap();
     });
-    println!("k={k}, {threads} threads, {commitments} commitments, quotient {total} parts, {quotient_mb:.1} MB");
+    let srs = if stream { "streamed" } else { "in-memory" };
+    println!("k={k}, {srs} SRS, {threads} threads, {commitments} commitments, quotient {total} parts, {quotient_mb:.1} MB");
     println!("  no checkpoint        {plain:6.0} ms");
     println!(
         "  writing checkpoints  {saving:6.0} ms  ({:+.1}%)",

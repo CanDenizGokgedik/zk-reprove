@@ -57,6 +57,18 @@ pub mod traits {
     pub trait MsmAccel<C: CurveAffine> {
         fn msm(&self, coeffs: &[C::Scalar], base: &[C]) -> C::Curve;
 
+        /// Returns `compute()`, the commitment to `coeffs`, or the same point from an earlier
+        /// run of the same proof. For MSMs that do not go through [`Self::msm`] because their
+        /// bases are not in memory.
+        fn commitment(
+            &self,
+            coeffs: &[C::Scalar],
+            compute: &mut dyn FnMut() -> C::Curve,
+        ) -> C::Curve {
+            let _ = coeffs;
+            compute()
+        }
+
         /// Returns `compute()`, or the same values from an earlier run of the same proof.
         /// The prover wraps its costliest non-MSM step in this: the quotient polynomial,
         /// computed in independent parts numbered from 0.

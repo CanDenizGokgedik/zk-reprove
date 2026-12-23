@@ -1609,12 +1609,60 @@
  }
  
  #[test]
+--- a/halo2_backend/src/poly/kzg/commitment.rs
++++ b/halo2_backend/src/poly/kzg/commitment.rs
+@@ -490,12 +490,14 @@
+         // Stream the Lagrange-basis SRS from disk when enabled.
+         if let Some(s) = &self.streaming {
+             let scalars: Vec<E::Fr> = poly.iter().copied().collect();
+-            return halo2_stream::msm::msm_ooc_bases::<E::G1Affine>(
+-                &s.g_lagrange_path,
+-                &scalars,
+-                s.block,
+-            )
+-            .expect("streaming commit_lagrange");
++            return engine.commitment(&scalars, &mut || {
++                halo2_stream::msm::msm_ooc_bases::<E::G1Affine>(
++                    &s.g_lagrange_path,
++                    &scalars,
++                    s.block,
++                )
++                .expect("streaming commit_lagrange")
++            });
+         }
+         let mut scalars = Vec::with_capacity(poly.len());
+         scalars.extend(poly.iter());
+@@ -559,8 +561,10 @@
+         // Stream the coefficient-basis SRS from disk when enabled.
+         if let Some(s) = &self.streaming {
+             let scalars: Vec<E::Fr> = poly.iter().copied().collect();
+-            return halo2_stream::msm::msm_ooc_bases::<E::G1Affine>(&s.g_path, &scalars, s.block)
+-                .expect("streaming commit");
++            return engine.commitment(&scalars, &mut || {
++                halo2_stream::msm::msm_ooc_bases::<E::G1Affine>(&s.g_path, &scalars, s.block)
++                    .expect("streaming commit")
++            });
+         }
+         let mut scalars = Vec::with_capacity(poly.len());
+         scalars.extend(poly.iter());
 --- a/halo2_middleware/src/zal.rs
 +++ b/halo2_middleware/src/zal.rs
-@@ -57,6 +57,18 @@
+@@ -57,6 +57,30 @@
      pub trait MsmAccel<C: CurveAffine> {
          fn msm(&self, coeffs: &[C::Scalar], base: &[C]) -> C::Curve;
  
++        /// Returns `compute()`, the commitment to `coeffs`, or the same point from an earlier
++        /// run of the same proof. For MSMs that do not go through [`Self::msm`] because their
++        /// bases are not in memory.
++        fn commitment(
++            &self,
++            coeffs: &[C::Scalar],
++            compute: &mut dyn FnMut() -> C::Curve,
++        ) -> C::Curve {
++            let _ = coeffs;
++            compute()
++        }
++
 +        /// Returns `compute()`, or the same values from an earlier run of the same proof.
 +        /// The prover wraps its costliest non-MSM step in this: the quotient polynomial,
 +        /// computed in independent parts numbered from 0.

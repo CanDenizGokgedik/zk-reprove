@@ -1,6 +1,6 @@
 //! Resume, as an MSM engine.
 //!
-//! The in-memory prover computes its commitments one after another through its MSM engine,
+//! The prover computes its commitments one after another through its MSM engine,
 //! and with position-indexed blinding the n-th call has the same input in every run of a
 //! job. So the engine records each result, and on resume returns it instead of computing
 //! it again. The prover rebuilds everything else (witness, blinding, transcript).
@@ -10,7 +10,8 @@
 //! part is a function of the job, its number and the polynomials committed before it; the file
 //! is bound to all three, so a value from any other state does not open.
 //!
-//! The streaming SRS mode bypasses the engine, so it is not covered.
+//! With the SRS streamed from disk the engine does not compute the MSMs, but it is still asked
+//! for each commitment. The scalars are the same, so a checkpoint fits both modes.
 
 use blake2b_simd::Params as Blake2b;
 use halo2_middleware::zal::traits::MsmAccel;
@@ -105,15 +106,13 @@ impl<M, F: FnMut(Saved)> ResumableMsm<M, F> {
         }
         hash.finalize().as_bytes().try_into().expect("32-byte tag")
     }
-}
 
-impl<C, M, F> MsmAccel<C> for &ResumableMsm<M, F>
-where
-    C: CurveAffine + GroupEncoding,
-    M: MsmAccel<C>,
-    F: FnMut(Saved),
-{
-    fn msm(&self, coeffs: &[C::Scalar], base: &[C]) -> C::Curve {
+    /// The next commitment of the job: from the checkpoint if it has it, else computed and saved.
+    fn next_commitment<C: CurveAffine + GroupEncoding>(
+        &self,
+        coeffs: &[C::Scalar],
+        compute: impl FnOnce() -> C::Curve,
+    ) -> C::Curve {
         let call = {
             let mut state = self.state.lock().unwrap();
             state.calls += 1;
@@ -141,7 +140,7 @@ where
             }
         }
 
-        let result = self.inner.msm(coeffs, base);
+        let result = compute();
 
         let mut state = self.state.lock().unwrap();
         state.stats.computed += 1;
@@ -156,6 +155,21 @@ where
             }
         }
         result
+    }
+}
+
+impl<C, M, F> MsmAccel<C> for &ResumableMsm<M, F>
+where
+    C: CurveAffine + GroupEncoding,
+    M: MsmAccel<C>,
+    F: FnMut(Saved),
+{
+    fn msm(&self, coeffs: &[C::Scalar], base: &[C]) -> C::Curve {
+        self.next_commitment::<C>(coeffs, || self.inner.msm(coeffs, base))
+    }
+
+    fn commitment(&self, coeffs: &[C::Scalar], compute: &mut dyn FnMut() -> C::Curve) -> C::Curve {
+        self.next_commitment::<C>(coeffs, compute)
     }
 
     fn cached(&self, part: usize, compute: &mut dyn FnMut() -> Vec<C::Scalar>) -> Vec<C::Scalar> {
