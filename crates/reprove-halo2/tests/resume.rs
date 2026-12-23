@@ -5,7 +5,7 @@ use reprove_halo2::{
 use std::{
     ffi::OsString,
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     thread::sleep,
     time::{Duration, Instant},
@@ -61,11 +61,14 @@ fn streamed<C: Workload>(mut job: ProvingJob<C>) -> (ProvingJob<C>, tempfile::Te
 
 /// E1 + E2: interrupt `first` after any save, and let `job` resume with another thread count.
 fn resume_after_every_save<C: Workload>(first: &ProvingJob<C>, job: &ProvingJob<C>) {
+    let (proof, all) = snapshots(first);
+    assert!(proof == job.prove(3), "checkpointing changed the proof");
+    resume_from_each(job, &all);
+}
+
+fn resume_from_each<C: Workload>(job: &ProvingJob<C>, all: &[(Saved, Files)]) {
     let reference = job.prove(3);
     assert!(job.verify(&reference));
-    let (proof, all) = snapshots(first);
-    assert!(proof == reference, "checkpointing changed the proof");
-
     let (mut commitments, mut parts) = (0, 0);
     let total = all.len() - job.quotient_parts();
     for (i, (saved, files)) in all.iter().enumerate() {
@@ -136,6 +139,69 @@ fn complete_checkpoint_needs_no_srs() {
     let run = job.prove_resumable(2, &path, |_| {}).unwrap();
     assert!(run.proof == first.proof);
     assert_eq!((run.reused, run.computed), (first.computed, 0));
+}
+
+/// Where `handoff_write` leaves its snapshots for `handoff_resume`, usually on another machine.
+fn handoff_dir(circuit: &str) -> PathBuf {
+    let dir = std::env::var_os("HANDOFF_DIR").expect("HANDOFF_DIR is not set");
+    Path::new(&dir).join(circuit)
+}
+
+fn write_handoff<C: Workload>(circuit: &str, job: &ProvingJob<C>) {
+    for (i, (saved, files)) in snapshots(job).1.iter().enumerate() {
+        let name = match saved {
+            Saved::Commitments(n) => format!("{i:02}-commitments-{n}"),
+            Saved::QuotientPart(n) => format!("{i:02}-part-{n}"),
+        };
+        let dir = handoff_dir(circuit).join(name);
+        fs::create_dir_all(&dir).unwrap();
+        for (name, bytes) in files {
+            fs::write(dir.join(name), bytes).unwrap();
+        }
+    }
+}
+
+fn read_handoff(circuit: &str) -> Vec<(Saved, Files)> {
+    let mut dirs: Vec<_> = fs::read_dir(handoff_dir(circuit))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    dirs.sort();
+    let saved = |dir: &PathBuf| {
+        let name = dir.file_name().unwrap().to_str().unwrap();
+        let [_, kind, n] = name.split('-').collect::<Vec<_>>()[..] else {
+            panic!("unexpected {name}")
+        };
+        let n = n.parse().unwrap();
+        match kind {
+            "commitments" => Saved::Commitments(n),
+            _ => Saved::QuotientPart(n),
+        }
+    };
+    dirs.iter().map(|d| (saved(d), read_dir(d))).collect()
+}
+
+/// E4, first half. CI runs the second half on the other architecture.
+#[test]
+#[ignore = "needs HANDOFF_DIR"]
+fn handoff_write() {
+    write_handoff("all-arguments", &Job::new(K, SEED));
+    write_handoff("merkle", &MerkleJob::new(MIN_K, SEED));
+    let arch = handoff_dir("arch");
+    fs::write(arch, std::env::consts::ARCH).unwrap();
+}
+
+/// E4, second half: continue from every save of the other machine.
+#[test]
+#[ignore = "needs HANDOFF_DIR"]
+fn handoff_resume() {
+    let from = fs::read_to_string(handoff_dir("arch")).unwrap();
+    println!("from {from} to {}", std::env::consts::ARCH);
+    if std::env::var_os("HANDOFF_SAME_ARCH").is_none() {
+        assert_ne!(from, std::env::consts::ARCH);
+    }
+    resume_from_each(&Job::new(K, SEED), &read_handoff("all-arguments"));
+    resume_from_each(&MerkleJob::new(MIN_K, SEED), &read_handoff("merkle"));
 }
 
 /// The quotient is reused once it exists, and damage to its file only costs time.
