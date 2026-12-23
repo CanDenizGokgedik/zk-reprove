@@ -3,6 +3,7 @@
 use group::prime::PrimeCurveAffine;
 use group::Curve;
 use rand_core::RngCore;
+use reprove_rand::{BlindKind, Label, RandomnessSource};
 use std::collections::{BTreeSet, HashSet};
 use std::{collections::HashMap, iter};
 
@@ -150,8 +151,10 @@ pub struct ProverMulti<
     next_phase_index: usize,
     // Transcript to be updated
     transcript: &'a mut T,
-    // Randomness
+    // Passed on to the multi-open argument, which ignores it for KZG
     rng: R,
+    // Every blinding value, indexed by position
+    rand: RandomnessSource,
     _marker: std::marker::PhantomData<(P, E)>,
 }
 
@@ -172,12 +175,17 @@ impl<
         params: &'params Scheme::ParamsProver,
         pk: &'a ProvingKey<Scheme::Curve>,
         circuits_instances: &[Vec<Vec<Scheme::Scalar>>],
-        rng: R,
+        mut rng: R,
         transcript: &'a mut T,
     ) -> Result<Self, Error>
     where
         Scheme::Scalar: WithSmallOrderMulGroup<3> + FromUniformBytes<64>,
     {
+        // The only draw from the caller's RNG: all blinding derives from this key.
+        let mut key = [0u8; 32];
+        rng.fill_bytes(&mut key);
+        let rand = RandomnessSource::from_key(key);
+
         for instance in circuits_instances.iter() {
             if instance.len() != pk.vk.cs.num_instance_columns {
                 return Err(Error::InvalidInstances);
@@ -265,6 +273,7 @@ impl<
             phases,
             instances,
             rng,
+            rand,
             transcript,
             advices,
             challenges,
@@ -300,7 +309,7 @@ impl<
         let params = self.params;
         let meta = &self.pk.vk.cs;
 
-        let mut rng = &mut self.rng;
+        let rand = &self.rand;
 
         let advices = &mut self.advices;
         let challenges = &mut self.challenges;
@@ -367,7 +376,8 @@ impl<
         // Also sets advice_polys with the (blinding) updated advice columns and advice_blinds with
         // the blinding factor used for each advice column.
 
-        let mut commit_phase_fn = |advice: &mut AdviceSingle<Scheme::Curve, LagrangeCoeff>,
+        let mut commit_phase_fn = |circuit: usize,
+                                   advice: &mut AdviceSingle<Scheme::Curve, LagrangeCoeff>,
                                    witness: Vec<
             Option<Polynomial<Scheme::Scalar, LagrangeCoeff>>,
         >|
@@ -380,9 +390,11 @@ impl<
             // Add blinding factors to advice columns.
             for (column_index, advice_values) in column_indices.iter().zip(&mut advice_values) {
                 if !unblinded_advice.contains(column_index) {
-                    for cell in &mut advice_values[unusable_rows_start..] {
-                        *cell = Scheme::Scalar::random(&mut rng);
-                    }
+                    rand.fill(
+                        Label::new(BlindKind::AdviceRows, circuit, *column_index),
+                        unusable_rows_start as u64,
+                        &mut advice_values[unusable_rows_start..],
+                    );
                 } else {
                     #[cfg(feature = "sanity-checks")]
                     for cell in &advice_values[unusable_rows_start..] {
@@ -398,7 +410,7 @@ impl<
                     if unblinded_advice.contains(i) {
                         Blind::default()
                     } else {
-                        Blind(Scheme::Scalar::random(&mut rng))
+                        Blind(rand.field_at(Label::new(BlindKind::AdviceBlind, circuit, *i), 0))
                     }
                 })
                 .collect();
@@ -435,8 +447,10 @@ impl<
         // Update blindings for each advice column
         // [TRANSCRIPT-3]
 
-        for (witness, advice) in witness.into_iter().zip(advices.iter_mut()) {
+        for (circuit, (witness, advice)) in witness.into_iter().zip(advices.iter_mut()).enumerate()
+        {
             commit_phase_fn(
+                circuit,
                 advice,
                 witness
                     .into_iter()
@@ -761,7 +775,8 @@ impl<
         Scheme::Scalar: WithSmallOrderMulGroup<3> + FromUniformBytes<64>,
     {
         let mut lookups_fn =
-            |instance: &InstanceSingle<Scheme::Curve>,
+            |circuit: usize,
+             instance: &InstanceSingle<Scheme::Curve>,
              advice: &AdviceSingle<Scheme::Curve, LagrangeCoeff>|
              -> Result<Vec<lookup::prover::Permuted<Scheme::Curve>>, Error> {
                 self.pk
@@ -769,7 +784,8 @@ impl<
                     .cs
                     .lookups
                     .iter()
-                    .map(|lookup| {
+                    .enumerate()
+                    .map(|(index, lookup)| {
                         lookup_commit_permuted(
                             &self.engine,
                             lookup,
@@ -781,7 +797,9 @@ impl<
                             &self.pk.fixed_values,
                             &instance.instance_values,
                             challenges,
-                            &mut self.rng,
+                            &self.rand,
+                            circuit,
+                            index,
                             self.transcript,
                         )
                     })
@@ -791,9 +809,10 @@ impl<
             .instances
             .iter()
             .zip(self.advices.iter())
-            .map(|(instance, advice)| -> Result<Vec<_>, Error> {
+            .enumerate()
+            .map(|(circuit, (instance, advice))| -> Result<Vec<_>, Error> {
                 // Construct and commit to permuted values for each lookup
-                lookups_fn(instance, advice)
+                lookups_fn(circuit, instance, advice)
             })
             .collect::<Result<Vec<_>, _>>()?;
 
@@ -812,7 +831,8 @@ impl<
             .instances
             .iter()
             .zip(self.advices.iter())
-            .map(|(instance, advice)| {
+            .enumerate()
+            .map(|(circuit, (instance, advice))| {
                 permutation_commit(
                     &self.engine,
                     &self.pk.vk.cs.permutation,
@@ -824,7 +844,8 @@ impl<
                     &instance.instance_values,
                     beta,
                     gamma,
-                    &mut self.rng,
+                    &self.rand,
+                    circuit,
                     self.transcript,
                 )
             })
@@ -844,18 +865,22 @@ impl<
         let lookups_committed: Vec<Vec<lookup::prover::Committed<Scheme::Curve>>> =
             permuted_lookups
                 .into_iter()
-                .map(|lookups| -> Result<Vec<_>, _> {
+                .enumerate()
+                .map(|(circuit, lookups)| -> Result<Vec<_>, _> {
                     // Construct and commit to products for each lookup
                     lookups
                         .into_iter()
-                        .map(|lookup| {
+                        .enumerate()
+                        .map(|(index, lookup)| {
                             lookup.commit_product(
                                 &self.engine,
                                 self.pk,
                                 self.params,
                                 beta,
                                 gamma,
-                                &mut self.rng,
+                                &self.rand,
+                                circuit,
+                                index,
                                 self.transcript,
                             )
                         })
@@ -878,14 +903,16 @@ impl<
             .instances
             .iter()
             .zip(self.advices.iter())
-            .map(|(instance, advice)| -> Result<Vec<_>, _> {
+            .enumerate()
+            .map(|(circuit, (instance, advice))| -> Result<Vec<_>, _> {
                 // Compress expressions for each shuffle
                 self.pk
                     .vk
                     .cs
                     .shuffles
                     .iter()
-                    .map(|shuffle| {
+                    .enumerate()
+                    .map(|(index, shuffle)| {
                         shuffle_commit_product(
                             &self.engine,
                             shuffle,
@@ -898,7 +925,9 @@ impl<
                             &self.pk.fixed_values,
                             &instance.instance_values,
                             challenges,
-                            &mut self.rng,
+                            &self.rand,
+                            circuit,
+                            index,
                             self.transcript,
                         )
                     })
@@ -918,7 +947,7 @@ impl<
             &self.engine.msm_backend,
             self.params,
             &self.pk.vk.domain,
-            &mut self.rng,
+            &self.rand,
             self.transcript,
         )?;
         Ok(committed_vanishing)
@@ -964,7 +993,7 @@ impl<
             self.params,
             &self.pk.vk.domain,
             h_poly,
-            &mut self.rng,
+            &self.rand,
             self.transcript,
         )?;
         Ok(vanishing)

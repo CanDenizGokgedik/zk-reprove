@@ -13,8 +13,8 @@ and the verifier stay unchanged.
 ## What works today
 
 Stock PSE halo2 produces a different proof for each thread count, even with a fixed seed. The
-cause is the vanishing argument's random polynomial, which is seeded per thread. Here each of its
-coefficients depends only on a key and its position.
+cause is the vanishing argument's random polynomial, which is seeded per thread. Here every
+blinding value depends only on a key, a label and its position.
 
 | k | Distinct proofs across 1, 2, 3, 4 and 8 threads: stock | zk-reprove |
 |---|---|---|
@@ -29,7 +29,7 @@ All of these proofs verify. This was measured with one test circuit on an Apple 
 
 - [x] Audit of randomness use in the prover ([docs/randomness-audit.md](docs/randomness-audit.md))
 - [x] Proofs independent of the thread count
-- [ ] Position-indexed derivation for every remaining blinding site
+- [x] Position-indexed derivation for every blinding site
 - [ ] Checkpoints at phase boundaries, and resume
 - [ ] Same proof across in-memory and streaming modes, and across x86-64 and ARM64
 - [ ] TLA+ model of the checkpoint state machine
@@ -39,6 +39,7 @@ All of these proofs verify. This was measured with one test circuit on an Apple 
 
 ```bash
 cargo test --release
+cargo test --release -p reprove-halo2 --features audit   # no mask is used twice
 cargo run --release -p reprove-halo2 --example determinism
 ```
 

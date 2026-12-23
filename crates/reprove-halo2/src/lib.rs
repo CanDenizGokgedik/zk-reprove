@@ -26,6 +26,7 @@ use halo2curves::{
     bn256::{Bn256, Fr, G1Affine},
     ff::PrimeField,
 };
+use rand_core::RngCore;
 use reprove_rand::{RandomnessSource, Seed};
 
 #[derive(Clone, Debug)]
@@ -149,14 +150,19 @@ impl Circuit<Fr> for AllArguments {
 pub struct Job {
     params: ParamsKZG<Bn256>,
     pk: ProvingKey<G1Affine>,
-    circuit: AllArguments,
+    circuits: Vec<AllArguments>,
     instances: Vec<Vec<Vec<Fr>>>,
     seed: Seed,
 }
 
 impl Job {
-    /// The SRS secret is derived from a constant: test use only.
+    /// One circuit. The SRS secret is derived from a constant: test use only.
     pub fn new(k: u32, seed: [u8; 32]) -> Self {
+        Self::with_circuits(k, seed, 1)
+    }
+
+    /// A single proof for `count` identical circuits with identical witnesses.
+    pub fn with_circuits(k: u32, seed: [u8; 32], count: usize) -> Self {
         let srs_rng = RandomnessSource::from_key([0x5a; 32]).sequential_rng();
         let params = ParamsKZG::<Bn256>::setup(k, srs_rng);
         let circuit = AllArguments { k, offset: Some(3) };
@@ -166,8 +172,8 @@ impl Job {
         Self {
             params,
             pk,
-            circuit,
-            instances: vec![vec![vec![x]]],
+            circuits: vec![circuit; count],
+            instances: vec![vec![vec![x]]; count],
             seed: Seed::new(seed),
         }
     }
@@ -175,12 +181,16 @@ impl Job {
     fn source(&self) -> RandomnessSource {
         let mut pp = Vec::new();
         self.params.write(&mut pp).expect("write to Vec");
-        let x: Vec<u8> = self.instances[0][0]
+        let x: Vec<u8> = self
+            .instances
             .iter()
+            .flat_map(|circuit| &circuit[0])
             .flat_map(|v| v.to_repr().as_ref().to_vec())
             .collect();
-        let witness: Vec<u8> = (0..self.circuit.rows())
-            .flat_map(|i| self.circuit.value(i).unwrap().to_le_bytes())
+        let witness: Vec<u8> = self
+            .circuits
+            .iter()
+            .flat_map(|c| (0..c.rows()).flat_map(|i| c.value(i).unwrap().to_le_bytes()))
             .collect();
         RandomnessSource::derive(
             &self.seed,
@@ -193,7 +203,11 @@ impl Job {
 
     /// Proves on a dedicated pool of `threads` threads.
     pub fn prove(&self, threads: usize) -> Vec<u8> {
-        let rng = self.source().sequential_rng();
+        self.prove_with_rng(threads, self.source().sequential_rng())
+    }
+
+    /// As [`Self::prove`], with the caller's RNG in place of the job key.
+    pub fn prove_with_rng(&self, threads: usize, rng: impl RngCore + Send) -> Vec<u8> {
         rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .build()
@@ -203,7 +217,7 @@ impl Job {
                 create_proof::<KZGCommitmentScheme<Bn256>, ProverSHPLONK<'_, Bn256>, _, _, _, _>(
                     &self.params,
                     &self.pk,
-                    &[self.circuit.clone()],
+                    &self.circuits,
                     &self.instances,
                     rng,
                     &mut transcript,

@@ -15,7 +15,7 @@ use zeroize::Zeroizing;
 /// Version of the derivation *and* of the label assignment. It is bound into the job
 /// key, so changing where a value is used can never reuse an old value elsewhere.
 /// Bump it whenever a label's meaning changes.
-pub const SCHEME_VERSION: u32 = 1;
+pub const SCHEME_VERSION: u32 = 2;
 
 const PERSONAL: &[u8; 16] = b"ReProve-job-key\0";
 
@@ -33,31 +33,76 @@ impl Seed {
 
 /// What a value blinds. Discriminants are part of the derivation: never renumber
 /// them without bumping [`SCHEME_VERSION`].
+///
+/// `*Rows` kinds are indexed by absolute row (or coefficient) number, `*Blind` kinds
+/// always by 0.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum BlindKind {
-    /// Coefficients of the vanishing argument's random polynomial.
     VanishingRandomPoly = 1,
-    /// Sequential stream for prover code that still consumes an `RngCore`.
+    VanishingBlind = 2,
+    AdviceRows = 3,
+    AdviceBlind = 4,
+    LookupInputRows = 5,
+    LookupInputBlind = 6,
+    LookupTableRows = 7,
+    LookupTableBlind = 8,
+    PermutationProductRows = 9,
+    PermutationProductBlind = 10,
+    LookupProductRows = 11,
+    LookupProductBlind = 12,
+    ShuffleProductRows = 13,
+    ShuffleProductBlind = 14,
+    QuotientBlind = 15,
+    /// Sequential stream handed to APIs that take an `RngCore`.
     SequentialRng = 255,
+}
+
+impl BlindKind {
+    /// Prover phase that consumes this kind, numbered as in the randomness audit.
+    fn phase(self) -> u8 {
+        use BlindKind::*;
+        match self {
+            SequentialRng => 0,
+            AdviceRows | AdviceBlind => 1,
+            LookupInputRows | LookupInputBlind | LookupTableRows | LookupTableBlind => 2,
+            PermutationProductRows
+            | PermutationProductBlind
+            | LookupProductRows
+            | LookupProductBlind
+            | ShuffleProductRows
+            | ShuffleProductBlind => 3,
+            VanishingRandomPoly | VanishingBlind => 4,
+            QuotientBlind => 5,
+        }
+    }
 }
 
 /// Names one independent sequence of values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Label {
-    /// Prover phase, numbered as in the randomness audit.
-    pub phase: u8,
-    pub kind: BlindKind,
-    /// Circuit index within a multi-circuit proof.
-    pub circuit: u16,
-    /// Column, lookup, shuffle or permutation-set index.
-    pub column: u32,
+    kind: BlindKind,
+    circuit: u16,
+    column: u32,
 }
 
 impl Label {
+    /// `circuit` is the circuit's index within a multi-circuit proof. `column` is the
+    /// column, lookup, shuffle, permutation-set or quotient-piece index.
+    ///
+    /// # Panics
+    /// If an index does not fit: truncating it would reuse another label's values.
+    pub fn new(kind: BlindKind, circuit: usize, column: usize) -> Self {
+        Self {
+            kind,
+            circuit: circuit.try_into().expect("circuit index fits in 16 bits"),
+            column: column.try_into().expect("column index fits in 32 bits"),
+        }
+    }
+
     /// Injective packing into the 64-bit ChaCha stream id.
     fn stream_id(self) -> u64 {
-        (self.phase as u64) << 56
+        (self.kind.phase() as u64) << 56
             | (self.kind as u64) << 48
             | (self.circuit as u64) << 32
             | self.column as u64
@@ -68,8 +113,19 @@ impl Label {
 ///
 /// The key is wiped on drop. `ChaCha20Rng` does not wipe its own state, so short-lived
 /// copies remain in memory; reading process memory is outside the threat model.
+///
+/// With the `audit` feature, asking one source twice for the same value panics: within
+/// one proving run that would mean two polynomials share a mask.
 pub struct RandomnessSource {
     key: Zeroizing<[u8; 32]>,
+    #[cfg(feature = "audit")]
+    used: std::sync::Mutex<std::collections::HashSet<(Label, u64)>>,
+}
+
+impl std::fmt::Debug for RandomnessSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RandomnessSource(<secret>)")
+    }
 }
 
 impl RandomnessSource {
@@ -93,42 +149,43 @@ impl RandomnessSource {
             .update(w_digest)
             .update(x)
             .finalize();
-        let mut key = Zeroizing::new([0u8; 32]);
-        key.copy_from_slice(hash.as_bytes());
-        Self { key }
+        Self::from_key(hash.as_bytes().try_into().expect("32-byte hash"))
     }
 
     /// Uses an already uniform secret key directly.
     pub fn from_key(key: [u8; 32]) -> Self {
         Self {
             key: Zeroizing::new(key),
+            #[cfg(feature = "audit")]
+            used: Default::default(),
         }
     }
 
     /// The value at `index` of the sequence named by `label`.
     pub fn field_at<F: FromUniformBytes<64>>(&self, label: Label, index: u64) -> F {
-        next(&mut self.rng_at(label, index))
+        let mut out = [F::ZERO];
+        self.fill(label, index, &mut out);
+        out[0]
     }
 
     /// Writes the values at `start, start + 1, ...` into `out`. Same values as repeated
     /// [`Self::field_at`], without the cost of a seek per element.
     pub fn fill<F: FromUniformBytes<64>>(&self, label: Label, start: u64, out: &mut [F]) {
+        #[cfg(feature = "audit")]
+        {
+            let mut used = self.used.lock().unwrap();
+            for index in (start..).take(out.len()) {
+                assert!(used.insert((label, index)), "{label:?}[{index}] reused");
+            }
+        }
         let mut rng = self.rng_at(label, start);
         out.iter_mut().for_each(|v| *v = next(&mut rng));
     }
 
-    /// A sequential generator for prover code not yet converted to indexed access.
-    /// Reproducible only as long as that code draws in a fixed order.
+    /// A sequential generator, for APIs that take an `RngCore`. Reproducible only as long
+    /// as the consumer draws in a fixed order.
     pub fn sequential_rng(&self) -> ChaCha20Rng {
-        self.rng_at(
-            Label {
-                phase: 0,
-                kind: BlindKind::SequentialRng,
-                circuit: 0,
-                column: 0,
-            },
-            0,
-        )
+        self.rng_at(Label::new(BlindKind::SequentialRng, 0, 0), 0)
     }
 
     fn rng_at(&self, label: Label, index: u64) -> ChaCha20Rng {
@@ -154,7 +211,6 @@ mod tests {
     use std::collections::HashSet;
 
     const L: Label = Label {
-        phase: 5,
         kind: BlindKind::VanishingRandomPoly,
         circuit: 0,
         column: 0,
@@ -176,7 +232,6 @@ mod tests {
         let s = source();
         let labels = [
             L,
-            Label { phase: 6, ..L },
             Label {
                 kind: BlindKind::SequentialRng,
                 ..L
@@ -210,22 +265,30 @@ mod tests {
 
     #[test]
     fn access_order_and_chunking_do_not_matter() {
-        let s = source();
         let n = 1000;
         let mut sequential = vec![Fr::default(); n];
-        s.fill(L, 0, &mut sequential);
+        source().fill(L, 0, &mut sequential);
 
         for i in (0..n).rev() {
-            assert_eq!(s.field_at::<Fr>(L, i as u64), sequential[i]);
+            assert_eq!(source().field_at::<Fr>(L, i as u64), sequential[i]);
         }
         for chunk in [1, 3, 7, 64, 333, 1000] {
             let mut parallel = vec![Fr::default(); n];
             parallel
                 .par_chunks_mut(chunk)
                 .enumerate()
-                .for_each(|(c, out)| s.fill(L, (c * chunk) as u64, out));
+                .for_each(|(c, out)| source().fill(L, (c * chunk) as u64, out));
             assert_eq!(parallel, sequential, "chunk size {chunk}");
         }
+    }
+
+    #[cfg(feature = "audit")]
+    #[test]
+    #[should_panic(expected = "reused")]
+    fn audit_catches_reuse() {
+        let s = source();
+        s.fill(L, 0, &mut [Fr::default(); 4]);
+        s.field_at::<Fr>(L, 3);
     }
 
     /// Pins the derivation across versions and architectures. The expected values were
@@ -239,8 +302,8 @@ mod tests {
         assert_eq!(
             [hex(0), hex(12345)],
             [
-                "9f85b3d5d438c9351d8876cf1addc16090d1c4fd29c02ef4304b98471b7ff800",
-                "b0c9b6dddbfd8f76aa096cf0cf07f9b3f450b6492bf26513cfaf8cd1b384742a",
+                "baea759687f1f7095f31698786c0b7d5e67b28d4dcecefcdbbf46e4270ab691f",
+                "782fd070585f8e6409bef5007dde2dcdea16d84b48bc2252cd0c5af74d762f2b",
             ]
         );
     }

@@ -1,0 +1,699 @@
+--- a/halo2_backend/Cargo.toml
++++ b/halo2_backend/Cargo.toml
+@@ -40,6 +40,8 @@
+ halo2_middleware = { path = "../halo2_middleware" }
+ # Out-of-core SRS + quotient streaming. Leaf crate, halo2curves-only, no cycle.
+ halo2-stream = { path = "../../halo2-stream" }
++# ReProve: position-indexed blinding randomness.
++reprove-rand = { path = "../../crates/reprove-rand" }
+ 
+ [dev-dependencies]
+ assert_matches = "1.5"
+--- a/halo2_backend/src/plonk/lookup/prover.rs
++++ b/halo2_backend/src/plonk/lookup/prover.rs
+@@ -15,10 +15,10 @@
+     ff::{BatchInvert, Field},
+     Curve,
+ };
+-use halo2_middleware::ff::WithSmallOrderMulGroup;
++use halo2_middleware::ff::{FromUniformBytes, WithSmallOrderMulGroup};
+ use halo2_middleware::poly::Rotation;
+ use halo2_middleware::zal::{impls::PlonkEngine, traits::MsmAccel};
+-use rand_core::RngCore;
++use reprove_rand::{BlindKind, Label, RandomnessSource};
+ use std::{
+     collections::BTreeMap,
+     iter,
+@@ -58,11 +58,10 @@
+ #[allow(clippy::too_many_arguments)]
+ pub(in crate::plonk) fn lookup_commit_permuted<
+     'a,
+-    F: WithSmallOrderMulGroup<3>,
++    F: WithSmallOrderMulGroup<3> + FromUniformBytes<64>,
+     C,
+     P: Params<C>,
+     E: EncodedChallenge<C>,
+-    R: RngCore,
+     T: TranscriptWrite<C, E>,
+     M: MsmAccel<C>,
+ >(
+@@ -76,7 +75,9 @@
+     fixed_values: &'a [Polynomial<C::Scalar, LagrangeCoeff>],
+     instance_values: &'a [Polynomial<C::Scalar, LagrangeCoeff>],
+     challenges: &'a [C::Scalar],
+-    mut rng: R,
++    rand: &RandomnessSource,
++    circuit: usize,
++    index: usize,
+     transcript: &mut T,
+ ) -> Result<Permuted<C>, Error>
+ where
+@@ -115,26 +116,28 @@
+         pk,
+         params,
+         domain,
+-        &mut rng,
++        rand,
++        circuit,
++        index,
+         &compressed_input_expression,
+         &compressed_table_expression,
+     )?;
+ 
+     // Closure to construct commitment to vector of values
+-    let mut commit_values = |values: &Polynomial<C::Scalar, LagrangeCoeff>| {
++    let commit_values = |values: &Polynomial<C::Scalar, LagrangeCoeff>, kind| {
+         let poly = pk.vk.domain.lagrange_to_coeff(values.clone());
+-        let blind = Blind(C::Scalar::random(&mut rng));
++        let blind = Blind(rand.field_at(Label::new(kind, circuit, index), 0));
+         let commitment = params.commit_lagrange(&engine.msm_backend, values, blind);
+         (poly, commitment)
+     };
+ 
+     // Commit to permuted input expression
+     let (permuted_input_poly, permuted_input_commitment_projective) =
+-        commit_values(&permuted_input_expression);
++        commit_values(&permuted_input_expression, BlindKind::LookupInputBlind);
+ 
+     // Commit to permuted table expression
+     let (permuted_table_poly, permuted_table_commitment_projective) =
+-        commit_values(&permuted_table_expression);
++        commit_values(&permuted_table_expression, BlindKind::LookupTableBlind);
+ 
+     let [permuted_input_commitment, permuted_table_commitment] = {
+         let mut affines = [C::identity(); 2];
+@@ -174,7 +177,6 @@
+     pub(in crate::plonk) fn commit_product<
+         P: Params<C>,
+         E: EncodedChallenge<C>,
+-        R: RngCore,
+         T: TranscriptWrite<C, E>,
+         M: MsmAccel<C>,
+     >(
+@@ -184,9 +186,14 @@
+         params: &P,
+         beta: ChallengeBeta<C>,
+         gamma: ChallengeGamma<C>,
+-        mut rng: R,
++        rand: &RandomnessSource,
++        circuit: usize,
++        index: usize,
+         transcript: &mut T,
+-    ) -> Result<Committed<C>, Error> {
++    ) -> Result<Committed<C>, Error>
++    where
++        C::Scalar: FromUniformBytes<64>,
++    {
+         let blinding_factors = pk.vk.cs.blinding_factors();
+         // Goal is to compute the products of fractions
+         //
+@@ -240,6 +247,8 @@
+         // s'(\omega^i) is the permuted table expression,
+         // and i is the ith row of the expression.
+ 
++        let rows = Label::new(BlindKind::LookupProductRows, circuit, index);
++
+         // Compute the evaluations of the lookup product polynomial
+         // over our domain, starting with z[0] = 1
+         let z = iter::once(C::Scalar::ONE)
+@@ -252,7 +261,10 @@
+             // be a boolean (and ideally 1, else soundness is broken)
+             .take(params.n() as usize - blinding_factors)
+             // Chain random blinding factors.
+-            .chain((0..blinding_factors).map(|_| C::Scalar::random(&mut rng)))
++            .chain(
++                (params.n() as usize - blinding_factors..params.n() as usize)
++                    .map(|row| rand.field_at(rows, row as u64)),
++            )
+             .collect::<Vec<_>>();
+         assert_eq!(z.len(), params.n() as usize);
+         let z = pk.vk.domain.lagrange_from_vec(z);
+@@ -295,7 +307,8 @@
+             assert_eq!(z[u], C::Scalar::ONE);
+         }
+ 
+-        let product_blind = Blind(C::Scalar::random(rng));
++        let product_blind =
++            Blind(rand.field_at(Label::new(BlindKind::LookupProductBlind, circuit, index), 0));
+         let product_commitment = params
+             .commit_lagrange(&engine.msm_backend, &z, product_blind)
+             .to_affine();
+@@ -390,14 +403,20 @@
+ /// - the first row in a sequence of like values in A' is the row
+ ///   that has the corresponding value in S'.
+ /// This method returns (A', S') if no errors are encountered.
+-fn permute_expression_pair<C: CurveAffine, P: Params<C>, R: RngCore>(
++#[allow(clippy::too_many_arguments)]
++fn permute_expression_pair<C: CurveAffine, P: Params<C>>(
+     pk: &ProvingKey<C>,
+     params: &P,
+     domain: &EvaluationDomain<C::Scalar>,
+-    mut rng: R,
++    rand: &RandomnessSource,
++    circuit: usize,
++    index: usize,
+     input_expression: &Polynomial<C::Scalar, LagrangeCoeff>,
+     table_expression: &Polynomial<C::Scalar, LagrangeCoeff>,
+-) -> Result<ExpressionPair<C::Scalar>, Error> {
++) -> Result<ExpressionPair<C::Scalar>, Error>
++where
++    C::Scalar: FromUniformBytes<64>,
++{
+     let blinding_factors = pk.vk.cs.blinding_factors();
+     let usable_rows = params.n() as usize - (blinding_factors + 1);
+ 
+@@ -449,9 +468,17 @@
+     }
+     assert!(repeated_input_rows.is_empty());
+ 
+-    permuted_input_expression
+-        .extend((0..(blinding_factors + 1)).map(|_| C::Scalar::random(&mut rng)));
+-    permuted_table_coeffs.extend((0..(blinding_factors + 1)).map(|_| C::Scalar::random(&mut rng)));
++    for (values, kind) in [
++        (&mut permuted_input_expression, BlindKind::LookupInputRows),
++        (&mut permuted_table_coeffs, BlindKind::LookupTableRows),
++    ] {
++        values.resize(params.n() as usize, C::Scalar::ZERO);
++        rand.fill(
++            Label::new(kind, circuit, index),
++            usable_rows as u64,
++            &mut values[usable_rows..],
++        );
++    }
+     assert_eq!(permuted_input_expression.len(), params.n() as usize);
+     assert_eq!(permuted_table_coeffs.len(), params.n() as usize);
+ 
+--- a/halo2_backend/src/plonk/permutation/prover.rs
++++ b/halo2_backend/src/plonk/permutation/prover.rs
+@@ -2,9 +2,12 @@
+     ff::{BatchInvert, Field},
+     Curve,
+ };
+-use halo2_middleware::{ff::PrimeField, zal::impls::PlonkEngine};
++use halo2_middleware::{
++    ff::{FromUniformBytes, PrimeField},
++    zal::impls::PlonkEngine,
++};
+ use halo2_middleware::{permutation::ArgumentMid, zal::traits::MsmAccel};
+-use rand_core::RngCore;
++use reprove_rand::{BlindKind, Label, RandomnessSource};
+ use std::iter::{self, ExactSizeIterator};
+ 
+ use crate::{
+@@ -55,7 +58,6 @@
+     C: CurveAffine,
+     P: Params<C>,
+     E: EncodedChallenge<C>,
+-    R: RngCore,
+     T: TranscriptWrite<C, E>,
+     M: MsmAccel<C>,
+ >(
+@@ -69,9 +71,13 @@
+     instance: &[Polynomial<C::Scalar, LagrangeCoeff>],
+     beta: ChallengeBeta<C>,
+     gamma: ChallengeGamma<C>,
+-    mut rng: R,
++    rand: &RandomnessSource,
++    circuit: usize,
+     transcript: &mut T,
+-) -> Result<Committed<C>, Error> {
++) -> Result<Committed<C>, Error>
++where
++    C::Scalar: FromUniformBytes<64>,
++{
+     let domain = &pk.vk.domain;
+ 
+     // How many columns can be included in a single permutation polynomial?
+@@ -90,10 +96,11 @@
+ 
+     let mut sets = vec![];
+ 
+-    for (columns, permutations) in arg
++    for (set, (columns, permutations)) in arg
+         .columns
+         .chunks(chunk_len)
+         .zip(pkey.permutations.chunks(chunk_len))
++        .enumerate()
+     {
+         // Goal is to compute the products of fractions
+         //
+@@ -169,13 +176,19 @@
+         }
+         let mut z = domain.lagrange_from_vec(z);
+         // Set blinding factors
+-        for z in &mut z[params.n() as usize - blinding_factors..] {
+-            *z = C::Scalar::random(&mut rng);
+-        }
++        let blinding_start = params.n() as usize - blinding_factors;
++        rand.fill(
++            Label::new(BlindKind::PermutationProductRows, circuit, set),
++            blinding_start as u64,
++            &mut z[blinding_start..],
++        );
+         // Set new last_z
+         last_z = z[params.n() as usize - (blinding_factors + 1)];
+ 
+-        let blind = Blind(C::Scalar::random(&mut rng));
++        let blind = Blind(rand.field_at(
++            Label::new(BlindKind::PermutationProductBlind, circuit, set),
++            0,
++        ));
+ 
+         let permutation_product_commitment = params
+             .commit_lagrange(&engine.msm_backend, &z, blind)
+--- a/halo2_backend/src/plonk/prover.rs
++++ b/halo2_backend/src/plonk/prover.rs
+@@ -3,6 +3,7 @@
+ use group::prime::PrimeCurveAffine;
+ use group::Curve;
+ use rand_core::RngCore;
++use reprove_rand::{BlindKind, Label, RandomnessSource};
+ use std::collections::{BTreeSet, HashSet};
+ use std::{collections::HashMap, iter};
+ 
+@@ -150,8 +151,10 @@
+     next_phase_index: usize,
+     // Transcript to be updated
+     transcript: &'a mut T,
+-    // Randomness
++    // Passed on to the multi-open argument, which ignores it for KZG
+     rng: R,
++    // Every blinding value, indexed by position
++    rand: RandomnessSource,
+     _marker: std::marker::PhantomData<(P, E)>,
+ }
+ 
+@@ -172,12 +175,17 @@
+         params: &'params Scheme::ParamsProver,
+         pk: &'a ProvingKey<Scheme::Curve>,
+         circuits_instances: &[Vec<Vec<Scheme::Scalar>>],
+-        rng: R,
++        mut rng: R,
+         transcript: &'a mut T,
+     ) -> Result<Self, Error>
+     where
+         Scheme::Scalar: WithSmallOrderMulGroup<3> + FromUniformBytes<64>,
+     {
++        // The only draw from the caller's RNG: all blinding derives from this key.
++        let mut key = [0u8; 32];
++        rng.fill_bytes(&mut key);
++        let rand = RandomnessSource::from_key(key);
++
+         for instance in circuits_instances.iter() {
+             if instance.len() != pk.vk.cs.num_instance_columns {
+                 return Err(Error::InvalidInstances);
+@@ -265,6 +273,7 @@
+             phases,
+             instances,
+             rng,
++            rand,
+             transcript,
+             advices,
+             challenges,
+@@ -300,7 +309,7 @@
+         let params = self.params;
+         let meta = &self.pk.vk.cs;
+ 
+-        let mut rng = &mut self.rng;
++        let rand = &self.rand;
+ 
+         let advices = &mut self.advices;
+         let challenges = &mut self.challenges;
+@@ -367,7 +376,8 @@
+         // Also sets advice_polys with the (blinding) updated advice columns and advice_blinds with
+         // the blinding factor used for each advice column.
+ 
+-        let mut commit_phase_fn = |advice: &mut AdviceSingle<Scheme::Curve, LagrangeCoeff>,
++        let mut commit_phase_fn = |circuit: usize,
++                                   advice: &mut AdviceSingle<Scheme::Curve, LagrangeCoeff>,
+                                    witness: Vec<
+             Option<Polynomial<Scheme::Scalar, LagrangeCoeff>>,
+         >|
+@@ -380,9 +390,11 @@
+             // Add blinding factors to advice columns.
+             for (column_index, advice_values) in column_indices.iter().zip(&mut advice_values) {
+                 if !unblinded_advice.contains(column_index) {
+-                    for cell in &mut advice_values[unusable_rows_start..] {
+-                        *cell = Scheme::Scalar::random(&mut rng);
+-                    }
++                    rand.fill(
++                        Label::new(BlindKind::AdviceRows, circuit, *column_index),
++                        unusable_rows_start as u64,
++                        &mut advice_values[unusable_rows_start..],
++                    );
+                 } else {
+                     #[cfg(feature = "sanity-checks")]
+                     for cell in &advice_values[unusable_rows_start..] {
+@@ -398,7 +410,7 @@
+                     if unblinded_advice.contains(i) {
+                         Blind::default()
+                     } else {
+-                        Blind(Scheme::Scalar::random(&mut rng))
++                        Blind(rand.field_at(Label::new(BlindKind::AdviceBlind, circuit, *i), 0))
+                     }
+                 })
+                 .collect();
+@@ -435,8 +447,10 @@
+         // Update blindings for each advice column
+         // [TRANSCRIPT-3]
+ 
+-        for (witness, advice) in witness.into_iter().zip(advices.iter_mut()) {
++        for (circuit, (witness, advice)) in witness.into_iter().zip(advices.iter_mut()).enumerate()
++        {
+             commit_phase_fn(
++                circuit,
+                 advice,
+                 witness
+                     .into_iter()
+@@ -761,7 +775,8 @@
+         Scheme::Scalar: WithSmallOrderMulGroup<3> + FromUniformBytes<64>,
+     {
+         let mut lookups_fn =
+-            |instance: &InstanceSingle<Scheme::Curve>,
++            |circuit: usize,
++             instance: &InstanceSingle<Scheme::Curve>,
+              advice: &AdviceSingle<Scheme::Curve, LagrangeCoeff>|
+              -> Result<Vec<lookup::prover::Permuted<Scheme::Curve>>, Error> {
+                 self.pk
+@@ -769,7 +784,8 @@
+                     .cs
+                     .lookups
+                     .iter()
+-                    .map(|lookup| {
++                    .enumerate()
++                    .map(|(index, lookup)| {
+                         lookup_commit_permuted(
+                             &self.engine,
+                             lookup,
+@@ -781,7 +797,9 @@
+                             &self.pk.fixed_values,
+                             &instance.instance_values,
+                             challenges,
+-                            &mut self.rng,
++                            &self.rand,
++                            circuit,
++                            index,
+                             self.transcript,
+                         )
+                     })
+@@ -791,9 +809,10 @@
+             .instances
+             .iter()
+             .zip(self.advices.iter())
+-            .map(|(instance, advice)| -> Result<Vec<_>, Error> {
++            .enumerate()
++            .map(|(circuit, (instance, advice))| -> Result<Vec<_>, Error> {
+                 // Construct and commit to permuted values for each lookup
+-                lookups_fn(instance, advice)
++                lookups_fn(circuit, instance, advice)
+             })
+             .collect::<Result<Vec<_>, _>>()?;
+ 
+@@ -812,7 +831,8 @@
+             .instances
+             .iter()
+             .zip(self.advices.iter())
+-            .map(|(instance, advice)| {
++            .enumerate()
++            .map(|(circuit, (instance, advice))| {
+                 permutation_commit(
+                     &self.engine,
+                     &self.pk.vk.cs.permutation,
+@@ -824,7 +844,8 @@
+                     &instance.instance_values,
+                     beta,
+                     gamma,
+-                    &mut self.rng,
++                    &self.rand,
++                    circuit,
+                     self.transcript,
+                 )
+             })
+@@ -844,18 +865,22 @@
+         let lookups_committed: Vec<Vec<lookup::prover::Committed<Scheme::Curve>>> =
+             permuted_lookups
+                 .into_iter()
+-                .map(|lookups| -> Result<Vec<_>, _> {
++                .enumerate()
++                .map(|(circuit, lookups)| -> Result<Vec<_>, _> {
+                     // Construct and commit to products for each lookup
+                     lookups
+                         .into_iter()
+-                        .map(|lookup| {
++                        .enumerate()
++                        .map(|(index, lookup)| {
+                             lookup.commit_product(
+                                 &self.engine,
+                                 self.pk,
+                                 self.params,
+                                 beta,
+                                 gamma,
+-                                &mut self.rng,
++                                &self.rand,
++                                circuit,
++                                index,
+                                 self.transcript,
+                             )
+                         })
+@@ -878,14 +903,16 @@
+             .instances
+             .iter()
+             .zip(self.advices.iter())
+-            .map(|(instance, advice)| -> Result<Vec<_>, _> {
++            .enumerate()
++            .map(|(circuit, (instance, advice))| -> Result<Vec<_>, _> {
+                 // Compress expressions for each shuffle
+                 self.pk
+                     .vk
+                     .cs
+                     .shuffles
+                     .iter()
+-                    .map(|shuffle| {
++                    .enumerate()
++                    .map(|(index, shuffle)| {
+                         shuffle_commit_product(
+                             &self.engine,
+                             shuffle,
+@@ -898,7 +925,9 @@
+                             &self.pk.fixed_values,
+                             &instance.instance_values,
+                             challenges,
+-                            &mut self.rng,
++                            &self.rand,
++                            circuit,
++                            index,
+                             self.transcript,
+                         )
+                     })
+@@ -910,12 +939,15 @@
+ 
+     fn gen_committed_vanishing(
+         &mut self,
+-    ) -> Result<vanishing::prover::Committed<Scheme::Curve>, Error> {
++    ) -> Result<vanishing::prover::Committed<Scheme::Curve>, Error>
++    where
++        Scheme::Scalar: FromUniformBytes<64>,
++    {
+         let committed_vanishing = vanishing::Argument::commit(
+             &self.engine.msm_backend,
+             self.params,
+             &self.pk.vk.domain,
+-            &mut self.rng,
++            &self.rand,
+             self.transcript,
+         )?;
+         Ok(committed_vanishing)
+@@ -961,7 +993,7 @@
+             self.params,
+             &self.pk.vk.domain,
+             h_poly,
+-            &mut self.rng,
++            &self.rand,
+             self.transcript,
+         )?;
+         Ok(vanishing)
+--- a/halo2_backend/src/plonk/shuffle/prover.rs
++++ b/halo2_backend/src/plonk/shuffle/prover.rs
+@@ -12,9 +12,10 @@
+     transcript::{EncodedChallenge, TranscriptWrite},
+ };
+ use group::{ff::BatchInvert, ff::WithSmallOrderMulGroup, Curve};
++use halo2_middleware::ff::FromUniformBytes;
+ use halo2_middleware::poly::Rotation;
+ use halo2_middleware::zal::{impls::PlonkEngine, traits::MsmAccel};
+-use rand_core::RngCore;
++use reprove_rand::{BlindKind, Label, RandomnessSource};
+ use std::{
+     iter,
+     ops::{Mul, MulAssign},
+@@ -95,11 +96,10 @@
+ #[allow(clippy::too_many_arguments)]
+ pub(in crate::plonk) fn shuffle_commit_product<
+     'a,
+-    F: WithSmallOrderMulGroup<3>,
++    F: WithSmallOrderMulGroup<3> + FromUniformBytes<64>,
+     C,
+     P: Params<C>,
+     E: EncodedChallenge<C>,
+-    R: RngCore,
+     T: TranscriptWrite<C, E>,
+     M: MsmAccel<C>,
+ >(
+@@ -114,7 +114,9 @@
+     fixed_values: &'a [Polynomial<C::Scalar, LagrangeCoeff>],
+     instance_values: &'a [Polynomial<C::Scalar, LagrangeCoeff>],
+     challenges: &'a [C::Scalar],
+-    mut rng: R,
++    rand: &RandomnessSource,
++    circuit: usize,
++    index: usize,
+     transcript: &mut T,
+ ) -> Result<Committed<C>, Error>
+ where
+@@ -154,6 +156,8 @@
+         }
+     });
+ 
++    let rows = Label::new(BlindKind::ShuffleProductRows, circuit, index);
++
+     // Compute the evaluations of the shuffle product polynomial
+     // over our domain, starting with z[0] = 1
+     let z = iter::once(C::Scalar::ONE)
+@@ -166,7 +170,10 @@
+         // be a boolean (and ideally 1, else soundness is broken)
+         .take(params.n() as usize - blinding_factors)
+         // Chain random blinding factors.
+-        .chain((0..blinding_factors).map(|_| C::Scalar::random(&mut rng)))
++        .chain(
++            (params.n() as usize - blinding_factors..params.n() as usize)
++                .map(|row| rand.field_at(rows, row as u64)),
++        )
+         .collect::<Vec<_>>();
+     assert_eq!(z.len(), params.n() as usize);
+     let z = pk.vk.domain.lagrange_from_vec(z);
+@@ -188,7 +195,10 @@
+         assert_eq!(z[u], C::Scalar::ONE);
+     }
+ 
+-    let product_blind = Blind(C::Scalar::random(rng));
++    let product_blind = Blind(rand.field_at(
++        Label::new(BlindKind::ShuffleProductBlind, circuit, index),
++        0,
++    ));
+     let product_commitment = params
+         .commit_lagrange(&engine.msm_backend, &z, product_blind)
+         .to_affine();
+--- a/halo2_backend/src/plonk/vanishing/prover.rs
++++ b/halo2_backend/src/plonk/vanishing/prover.rs
+@@ -1,16 +1,14 @@
+-use std::{collections::HashMap, iter};
++use std::iter;
+ 
+ use crate::plonk::Error;
+ use group::Curve;
+-use halo2_middleware::ff::Field;
++use halo2_middleware::ff::{Field, FromUniformBytes};
+ use halo2_middleware::zal::{impls::PlonkEngine, traits::MsmAccel};
+-use rand_chacha::ChaCha20Rng;
+-use rand_core::{RngCore, SeedableRng};
++use reprove_rand::{BlindKind, Label, RandomnessSource};
+ 
+ use super::Argument;
+ use crate::{
+     arithmetic::{eval_polynomial, parallelize, CurveAffine},
+-    multicore::current_num_threads,
+     plonk::ChallengeX,
+     poly::{
+         commitment::{Blind, ParamsProver},
+@@ -37,49 +35,31 @@
+     pub(in crate::plonk) fn commit<
+         P: ParamsProver<C>,
+         E: EncodedChallenge<C>,
+-        R: RngCore,
+         T: TranscriptWrite<C, E>,
+     >(
+         engine: &impl MsmAccel<C>,
+         params: &P,
+         domain: &EvaluationDomain<C::Scalar>,
+-        mut rng: R,
++        rand: &RandomnessSource,
+         transcript: &mut T,
+-    ) -> Result<Committed<C>, Error> {
++    ) -> Result<Committed<C>, Error>
++    where
++        C::Scalar: FromUniformBytes<64>,
++    {
+         // Sample a random polynomial of degree n - 1
+         let n = 1usize << domain.k() as usize;
+         let mut rand_vec = vec![C::Scalar::ZERO; n];
+ 
+-        let num_threads = current_num_threads();
+-        let chunk_size = n / num_threads;
+-        let thread_seeds = (0..)
+-            .step_by(chunk_size + 1)
+-            .take(n % num_threads)
+-            .chain(
+-                (chunk_size != 0)
+-                    .then(|| ((n % num_threads) * (chunk_size + 1)..).step_by(chunk_size))
+-                    .into_iter()
+-                    .flatten(),
+-            )
+-            .take(num_threads)
+-            .zip(iter::repeat_with(|| {
+-                let mut seed = [0u8; 32];
+-                rng.fill_bytes(&mut seed);
+-                ChaCha20Rng::from_seed(seed)
+-            }))
+-            .collect::<HashMap<_, _>>();
+-
++        // Coefficient i depends only on (key, i), never on how rows are split across threads.
++        let label = Label::new(BlindKind::VanishingRandomPoly, 0, 0);
+         parallelize(&mut rand_vec, |chunk, offset| {
+-            let mut rng = thread_seeds[&offset].clone();
+-            chunk
+-                .iter_mut()
+-                .for_each(|v| *v = C::Scalar::random(&mut rng));
++            rand.fill(label, offset as u64, chunk)
+         });
+ 
+         let random_poly: Polynomial<C::Scalar, Coeff> = domain.coeff_from_vec(rand_vec);
+ 
+         // Sample a random blinding factor
+-        let random_blind = Blind(C::Scalar::random(rng));
++        let random_blind = Blind(rand.field_at(Label::new(BlindKind::VanishingBlind, 0, 0), 0));
+ 
+         // Commit
+         let c = params
+@@ -95,7 +75,6 @@
+     pub(in crate::plonk) fn construct<
+         P: ParamsProver<C>,
+         E: EncodedChallenge<C>,
+-        R: RngCore,
+         T: TranscriptWrite<C, E>,
+         M: MsmAccel<C>,
+     >(
+@@ -104,9 +83,12 @@
+         params: &P,
+         domain: &EvaluationDomain<C::Scalar>,
+         h_poly: Polynomial<C::Scalar, ExtendedLagrangeCoeff>,
+-        mut rng: R,
++        rand: &RandomnessSource,
+         transcript: &mut T,
+-    ) -> Result<Constructed<C>, Error> {
++    ) -> Result<Constructed<C>, Error>
++    where
++        C::Scalar: FromUniformBytes<64>,
++    {
+         // Divide by t(X) = X^{params.n} - 1.
+         let h_poly = domain.divide_by_vanishing_poly(h_poly);
+ 
+@@ -126,7 +108,8 @@
+         drop(h_poly);
+         let h_blinds: Vec<_> = h_pieces
+             .iter()
+-            .map(|_| Blind(C::Scalar::random(&mut rng)))
++            .enumerate()
++            .map(|(i, _)| Blind(rand.field_at(Label::new(BlindKind::QuotientBlind, 0, i), 0)))
+             .collect();
+ 
+         // Compute commitments to each h(X) piece

@@ -485,6 +485,7 @@ dependencies = [
  "blake2b_simd",
  "halo2_proofs",
  "halo2curves",
+ "rand_core",
  "rayon",
  "reprove-rand",
 ]

@@ -2,9 +2,12 @@ use group::{
     ff::{BatchInvert, Field},
     Curve,
 };
-use halo2_middleware::{ff::PrimeField, zal::impls::PlonkEngine};
+use halo2_middleware::{
+    ff::{FromUniformBytes, PrimeField},
+    zal::impls::PlonkEngine,
+};
 use halo2_middleware::{permutation::ArgumentMid, zal::traits::MsmAccel};
-use rand_core::RngCore;
+use reprove_rand::{BlindKind, Label, RandomnessSource};
 use std::iter::{self, ExactSizeIterator};
 
 use crate::{
@@ -55,7 +58,6 @@ pub(in crate::plonk) fn permutation_commit<
     C: CurveAffine,
     P: Params<C>,
     E: EncodedChallenge<C>,
-    R: RngCore,
     T: TranscriptWrite<C, E>,
     M: MsmAccel<C>,
 >(
@@ -69,9 +71,13 @@ pub(in crate::plonk) fn permutation_commit<
     instance: &[Polynomial<C::Scalar, LagrangeCoeff>],
     beta: ChallengeBeta<C>,
     gamma: ChallengeGamma<C>,
-    mut rng: R,
+    rand: &RandomnessSource,
+    circuit: usize,
     transcript: &mut T,
-) -> Result<Committed<C>, Error> {
+) -> Result<Committed<C>, Error>
+where
+    C::Scalar: FromUniformBytes<64>,
+{
     let domain = &pk.vk.domain;
 
     // How many columns can be included in a single permutation polynomial?
@@ -90,10 +96,11 @@ pub(in crate::plonk) fn permutation_commit<
 
     let mut sets = vec![];
 
-    for (columns, permutations) in arg
+    for (set, (columns, permutations)) in arg
         .columns
         .chunks(chunk_len)
         .zip(pkey.permutations.chunks(chunk_len))
+        .enumerate()
     {
         // Goal is to compute the products of fractions
         //
@@ -169,13 +176,19 @@ pub(in crate::plonk) fn permutation_commit<
         }
         let mut z = domain.lagrange_from_vec(z);
         // Set blinding factors
-        for z in &mut z[params.n() as usize - blinding_factors..] {
-            *z = C::Scalar::random(&mut rng);
-        }
+        let blinding_start = params.n() as usize - blinding_factors;
+        rand.fill(
+            Label::new(BlindKind::PermutationProductRows, circuit, set),
+            blinding_start as u64,
+            &mut z[blinding_start..],
+        );
         // Set new last_z
         last_z = z[params.n() as usize - (blinding_factors + 1)];
 
-        let blind = Blind(C::Scalar::random(&mut rng));
+        let blind = Blind(rand.field_at(
+            Label::new(BlindKind::PermutationProductBlind, circuit, set),
+            0,
+        ));
 
         let permutation_product_commitment = params
             .commit_lagrange(&engine.msm_backend, &z, blind)

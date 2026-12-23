@@ -4,7 +4,6 @@ use crate::plonk::Error;
 use group::Curve;
 use halo2_middleware::ff::{Field, FromUniformBytes};
 use halo2_middleware::zal::{impls::PlonkEngine, traits::MsmAccel};
-use rand_core::RngCore;
 use reprove_rand::{BlindKind, Label, RandomnessSource};
 
 use super::Argument;
@@ -36,13 +35,12 @@ impl<C: CurveAffine> Argument<C> {
     pub(in crate::plonk) fn commit<
         P: ParamsProver<C>,
         E: EncodedChallenge<C>,
-        R: RngCore,
         T: TranscriptWrite<C, E>,
     >(
         engine: &impl MsmAccel<C>,
         params: &P,
         domain: &EvaluationDomain<C::Scalar>,
-        mut rng: R,
+        rand: &RandomnessSource,
         transcript: &mut T,
     ) -> Result<Committed<C>, Error>
     where
@@ -52,25 +50,16 @@ impl<C: CurveAffine> Argument<C> {
         let n = 1usize << domain.k() as usize;
         let mut rand_vec = vec![C::Scalar::ZERO; n];
 
-        // ReProve: coefficient i depends only on (key, i), never on how rows are split
-        // across threads. The caller's RNG advances by a fixed amount.
-        let mut key = [0u8; 32];
-        rng.fill_bytes(&mut key);
-        let source = RandomnessSource::from_key(key);
-        let label = Label {
-            phase: 4,
-            kind: BlindKind::VanishingRandomPoly,
-            circuit: 0,
-            column: 0,
-        };
+        // Coefficient i depends only on (key, i), never on how rows are split across threads.
+        let label = Label::new(BlindKind::VanishingRandomPoly, 0, 0);
         parallelize(&mut rand_vec, |chunk, offset| {
-            source.fill(label, offset as u64, chunk)
+            rand.fill(label, offset as u64, chunk)
         });
 
         let random_poly: Polynomial<C::Scalar, Coeff> = domain.coeff_from_vec(rand_vec);
 
         // Sample a random blinding factor
-        let random_blind = Blind(C::Scalar::random(rng));
+        let random_blind = Blind(rand.field_at(Label::new(BlindKind::VanishingBlind, 0, 0), 0));
 
         // Commit
         let c = params
@@ -86,7 +75,6 @@ impl<C: CurveAffine> Committed<C> {
     pub(in crate::plonk) fn construct<
         P: ParamsProver<C>,
         E: EncodedChallenge<C>,
-        R: RngCore,
         T: TranscriptWrite<C, E>,
         M: MsmAccel<C>,
     >(
@@ -95,9 +83,12 @@ impl<C: CurveAffine> Committed<C> {
         params: &P,
         domain: &EvaluationDomain<C::Scalar>,
         h_poly: Polynomial<C::Scalar, ExtendedLagrangeCoeff>,
-        mut rng: R,
+        rand: &RandomnessSource,
         transcript: &mut T,
-    ) -> Result<Constructed<C>, Error> {
+    ) -> Result<Constructed<C>, Error>
+    where
+        C::Scalar: FromUniformBytes<64>,
+    {
         // Divide by t(X) = X^{params.n} - 1.
         let h_poly = domain.divide_by_vanishing_poly(h_poly);
 
@@ -117,7 +108,8 @@ impl<C: CurveAffine> Committed<C> {
         drop(h_poly);
         let h_blinds: Vec<_> = h_pieces
             .iter()
-            .map(|_| Blind(C::Scalar::random(&mut rng)))
+            .enumerate()
+            .map(|(i, _)| Blind(rand.field_at(Label::new(BlindKind::QuotientBlind, 0, i), 0)))
             .collect();
 
         // Compute commitments to each h(X) piece

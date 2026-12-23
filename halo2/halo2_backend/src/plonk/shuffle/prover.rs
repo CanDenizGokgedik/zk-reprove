@@ -12,9 +12,10 @@ use crate::{
     transcript::{EncodedChallenge, TranscriptWrite},
 };
 use group::{ff::BatchInvert, ff::WithSmallOrderMulGroup, Curve};
+use halo2_middleware::ff::FromUniformBytes;
 use halo2_middleware::poly::Rotation;
 use halo2_middleware::zal::{impls::PlonkEngine, traits::MsmAccel};
-use rand_core::RngCore;
+use reprove_rand::{BlindKind, Label, RandomnessSource};
 use std::{
     iter,
     ops::{Mul, MulAssign},
@@ -95,11 +96,10 @@ where
 #[allow(clippy::too_many_arguments)]
 pub(in crate::plonk) fn shuffle_commit_product<
     'a,
-    F: WithSmallOrderMulGroup<3>,
+    F: WithSmallOrderMulGroup<3> + FromUniformBytes<64>,
     C,
     P: Params<C>,
     E: EncodedChallenge<C>,
-    R: RngCore,
     T: TranscriptWrite<C, E>,
     M: MsmAccel<C>,
 >(
@@ -114,7 +114,9 @@ pub(in crate::plonk) fn shuffle_commit_product<
     fixed_values: &'a [Polynomial<C::Scalar, LagrangeCoeff>],
     instance_values: &'a [Polynomial<C::Scalar, LagrangeCoeff>],
     challenges: &'a [C::Scalar],
-    mut rng: R,
+    rand: &RandomnessSource,
+    circuit: usize,
+    index: usize,
     transcript: &mut T,
 ) -> Result<Committed<C>, Error>
 where
@@ -154,6 +156,8 @@ where
         }
     });
 
+    let rows = Label::new(BlindKind::ShuffleProductRows, circuit, index);
+
     // Compute the evaluations of the shuffle product polynomial
     // over our domain, starting with z[0] = 1
     let z = iter::once(C::Scalar::ONE)
@@ -166,7 +170,10 @@ where
         // be a boolean (and ideally 1, else soundness is broken)
         .take(params.n() as usize - blinding_factors)
         // Chain random blinding factors.
-        .chain((0..blinding_factors).map(|_| C::Scalar::random(&mut rng)))
+        .chain(
+            (params.n() as usize - blinding_factors..params.n() as usize)
+                .map(|row| rand.field_at(rows, row as u64)),
+        )
         .collect::<Vec<_>>();
     assert_eq!(z.len(), params.n() as usize);
     let z = pk.vk.domain.lagrange_from_vec(z);
@@ -188,7 +195,10 @@ where
         assert_eq!(z[u], C::Scalar::ONE);
     }
 
-    let product_blind = Blind(C::Scalar::random(rng));
+    let product_blind = Blind(rand.field_at(
+        Label::new(BlindKind::ShuffleProductBlind, circuit, index),
+        0,
+    ));
     let product_commitment = params
         .commit_lagrange(&engine.msm_backend, &z, product_blind)
         .to_affine();

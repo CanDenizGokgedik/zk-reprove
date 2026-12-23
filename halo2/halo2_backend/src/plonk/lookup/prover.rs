@@ -15,10 +15,10 @@ use group::{
     ff::{BatchInvert, Field},
     Curve,
 };
-use halo2_middleware::ff::WithSmallOrderMulGroup;
+use halo2_middleware::ff::{FromUniformBytes, WithSmallOrderMulGroup};
 use halo2_middleware::poly::Rotation;
 use halo2_middleware::zal::{impls::PlonkEngine, traits::MsmAccel};
-use rand_core::RngCore;
+use reprove_rand::{BlindKind, Label, RandomnessSource};
 use std::{
     collections::BTreeMap,
     iter,
@@ -58,11 +58,10 @@ pub(in crate::plonk) struct Evaluated<C: CurveAffine> {
 #[allow(clippy::too_many_arguments)]
 pub(in crate::plonk) fn lookup_commit_permuted<
     'a,
-    F: WithSmallOrderMulGroup<3>,
+    F: WithSmallOrderMulGroup<3> + FromUniformBytes<64>,
     C,
     P: Params<C>,
     E: EncodedChallenge<C>,
-    R: RngCore,
     T: TranscriptWrite<C, E>,
     M: MsmAccel<C>,
 >(
@@ -76,7 +75,9 @@ pub(in crate::plonk) fn lookup_commit_permuted<
     fixed_values: &'a [Polynomial<C::Scalar, LagrangeCoeff>],
     instance_values: &'a [Polynomial<C::Scalar, LagrangeCoeff>],
     challenges: &'a [C::Scalar],
-    mut rng: R,
+    rand: &RandomnessSource,
+    circuit: usize,
+    index: usize,
     transcript: &mut T,
 ) -> Result<Permuted<C>, Error>
 where
@@ -115,26 +116,28 @@ where
         pk,
         params,
         domain,
-        &mut rng,
+        rand,
+        circuit,
+        index,
         &compressed_input_expression,
         &compressed_table_expression,
     )?;
 
     // Closure to construct commitment to vector of values
-    let mut commit_values = |values: &Polynomial<C::Scalar, LagrangeCoeff>| {
+    let commit_values = |values: &Polynomial<C::Scalar, LagrangeCoeff>, kind| {
         let poly = pk.vk.domain.lagrange_to_coeff(values.clone());
-        let blind = Blind(C::Scalar::random(&mut rng));
+        let blind = Blind(rand.field_at(Label::new(kind, circuit, index), 0));
         let commitment = params.commit_lagrange(&engine.msm_backend, values, blind);
         (poly, commitment)
     };
 
     // Commit to permuted input expression
     let (permuted_input_poly, permuted_input_commitment_projective) =
-        commit_values(&permuted_input_expression);
+        commit_values(&permuted_input_expression, BlindKind::LookupInputBlind);
 
     // Commit to permuted table expression
     let (permuted_table_poly, permuted_table_commitment_projective) =
-        commit_values(&permuted_table_expression);
+        commit_values(&permuted_table_expression, BlindKind::LookupTableBlind);
 
     let [permuted_input_commitment, permuted_table_commitment] = {
         let mut affines = [C::identity(); 2];
@@ -174,7 +177,6 @@ impl<C: CurveAffine> Permuted<C> {
     pub(in crate::plonk) fn commit_product<
         P: Params<C>,
         E: EncodedChallenge<C>,
-        R: RngCore,
         T: TranscriptWrite<C, E>,
         M: MsmAccel<C>,
     >(
@@ -184,9 +186,14 @@ impl<C: CurveAffine> Permuted<C> {
         params: &P,
         beta: ChallengeBeta<C>,
         gamma: ChallengeGamma<C>,
-        mut rng: R,
+        rand: &RandomnessSource,
+        circuit: usize,
+        index: usize,
         transcript: &mut T,
-    ) -> Result<Committed<C>, Error> {
+    ) -> Result<Committed<C>, Error>
+    where
+        C::Scalar: FromUniformBytes<64>,
+    {
         let blinding_factors = pk.vk.cs.blinding_factors();
         // Goal is to compute the products of fractions
         //
@@ -240,6 +247,8 @@ impl<C: CurveAffine> Permuted<C> {
         // s'(\omega^i) is the permuted table expression,
         // and i is the ith row of the expression.
 
+        let rows = Label::new(BlindKind::LookupProductRows, circuit, index);
+
         // Compute the evaluations of the lookup product polynomial
         // over our domain, starting with z[0] = 1
         let z = iter::once(C::Scalar::ONE)
@@ -252,7 +261,10 @@ impl<C: CurveAffine> Permuted<C> {
             // be a boolean (and ideally 1, else soundness is broken)
             .take(params.n() as usize - blinding_factors)
             // Chain random blinding factors.
-            .chain((0..blinding_factors).map(|_| C::Scalar::random(&mut rng)))
+            .chain(
+                (params.n() as usize - blinding_factors..params.n() as usize)
+                    .map(|row| rand.field_at(rows, row as u64)),
+            )
             .collect::<Vec<_>>();
         assert_eq!(z.len(), params.n() as usize);
         let z = pk.vk.domain.lagrange_from_vec(z);
@@ -295,7 +307,8 @@ impl<C: CurveAffine> Permuted<C> {
             assert_eq!(z[u], C::Scalar::ONE);
         }
 
-        let product_blind = Blind(C::Scalar::random(rng));
+        let product_blind =
+            Blind(rand.field_at(Label::new(BlindKind::LookupProductBlind, circuit, index), 0));
         let product_commitment = params
             .commit_lagrange(&engine.msm_backend, &z, product_blind)
             .to_affine();
@@ -390,14 +403,20 @@ type ExpressionPair<F> = (Polynomial<F, LagrangeCoeff>, Polynomial<F, LagrangeCo
 /// - the first row in a sequence of like values in A' is the row
 ///   that has the corresponding value in S'.
 /// This method returns (A', S') if no errors are encountered.
-fn permute_expression_pair<C: CurveAffine, P: Params<C>, R: RngCore>(
+#[allow(clippy::too_many_arguments)]
+fn permute_expression_pair<C: CurveAffine, P: Params<C>>(
     pk: &ProvingKey<C>,
     params: &P,
     domain: &EvaluationDomain<C::Scalar>,
-    mut rng: R,
+    rand: &RandomnessSource,
+    circuit: usize,
+    index: usize,
     input_expression: &Polynomial<C::Scalar, LagrangeCoeff>,
     table_expression: &Polynomial<C::Scalar, LagrangeCoeff>,
-) -> Result<ExpressionPair<C::Scalar>, Error> {
+) -> Result<ExpressionPair<C::Scalar>, Error>
+where
+    C::Scalar: FromUniformBytes<64>,
+{
     let blinding_factors = pk.vk.cs.blinding_factors();
     let usable_rows = params.n() as usize - (blinding_factors + 1);
 
@@ -449,9 +468,17 @@ fn permute_expression_pair<C: CurveAffine, P: Params<C>, R: RngCore>(
     }
     assert!(repeated_input_rows.is_empty());
 
-    permuted_input_expression
-        .extend((0..(blinding_factors + 1)).map(|_| C::Scalar::random(&mut rng)));
-    permuted_table_coeffs.extend((0..(blinding_factors + 1)).map(|_| C::Scalar::random(&mut rng)));
+    for (values, kind) in [
+        (&mut permuted_input_expression, BlindKind::LookupInputRows),
+        (&mut permuted_table_coeffs, BlindKind::LookupTableRows),
+    ] {
+        values.resize(params.n() as usize, C::Scalar::ZERO);
+        rand.fill(
+            Label::new(kind, circuit, index),
+            usable_rows as u64,
+            &mut values[usable_rows..],
+        );
+    }
     assert_eq!(permuted_input_expression.len(), params.n() as usize);
     assert_eq!(permuted_table_coeffs.len(), params.n() as usize);
 

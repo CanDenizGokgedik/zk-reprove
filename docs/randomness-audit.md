@@ -8,31 +8,33 @@ kullanımlarının taranması, prover yolunun okunması.
 
 | # | Aşama | Yer | Tür | Değer sayısı | Thread'e bağlı mı | Durum |
 |---|---|---|---|---|---|---|
-| 1 | 1 | `plonk/prover.rs`, `commit_phase` | Advice blinding satırları | blinding'li sütun başına `bf + 1` | Hayır | Sıralı |
-| 2 | 1 | aynı | Advice `Blind` | blinding'li sütun başına 1 | Hayır | Sıralı † |
-| 3 | 2 | `plonk/lookup/prover.rs`, `permute_expression_pair` | Permütasyonlu girdi ve tablo satırları | lookup başına `2(bf + 1)` | Hayır | Sıralı |
-| 4 | 2 | aynı dosya, `lookup_commit_permuted` | `Blind` | lookup başına 2 | Hayır | Sıralı † |
-| 5 | 3 | `plonk/permutation/prover.rs` | Çarpım polinomu satırları | küme başına `bf` | Hayır | Sıralı |
-| 6 | 3 | aynı | `Blind` | küme başına 1 | Hayır | Sıralı † |
-| 7 | 3 | `plonk/lookup/prover.rs`, `commit_product` | Çarpım satırları + `Blind` | lookup başına `bf` + 1 | Hayır | Sıralı († yalnız `Blind`) |
-| 8 | 3 | `plonk/shuffle/prover.rs` | Çarpım satırları + `Blind` | shuffle başına `bf` + 1 | Hayır | Sıralı († yalnız `Blind`) |
-| 9 | 4 | `plonk/vanishing/prover.rs`, `commit` | `random_poly` katsayıları | `n` | **Evet** (stokta) | **Konum indeksli** |
-| 10 | 4 | aynı | `Blind` | 1 | Hayır | Sıralı † |
-| 11 | 5 | aynı dosya, `construct` | h parçalarının `Blind`'ları | parça başına 1 | Hayır | Sıralı † |
+| 1 | 1 | `plonk/prover.rs`, `commit_phase` | Advice blinding satırları | blinding'li sütun başına `bf + 1` | Hayır | İndeksli |
+| 2 | 1 | aynı | Advice `Blind` | blinding'li sütun başına 1 | Hayır | İndeksli † |
+| 3 | 2 | `plonk/lookup/prover.rs`, `permute_expression_pair` | Permütasyonlu girdi ve tablo satırları | lookup başına `2(bf + 1)` | Hayır | İndeksli |
+| 4 | 2 | aynı dosya, `lookup_commit_permuted` | `Blind` | lookup başına 2 | Hayır | İndeksli † |
+| 5 | 3 | `plonk/permutation/prover.rs` | Çarpım polinomu satırları | küme başına `bf` | Hayır | İndeksli |
+| 6 | 3 | aynı | `Blind` | küme başına 1 | Hayır | İndeksli † |
+| 7 | 3 | `plonk/lookup/prover.rs`, `commit_product` | Çarpım satırları + `Blind` | lookup başına `bf` + 1 | Hayır | İndeksli († yalnız `Blind`) |
+| 8 | 3 | `plonk/shuffle/prover.rs` | Çarpım satırları + `Blind` | shuffle başına `bf` + 1 | Hayır | İndeksli († yalnız `Blind`) |
+| 9 | 4 | `plonk/vanishing/prover.rs`, `commit` | `random_poly` katsayıları | `n` | **Evet** (stokta) | İndeksli |
+| 10 | 4 | aynı | `Blind` | 1 | Hayır | İndeksli † |
+| 11 | 5 | aynı dosya, `construct` | h parçalarının `Blind`'ları | parça başına 1 | Hayır | İndeksli † |
 | 12 | 7 | `poly/kzg/multiopen/{gwc,shplonk}/prover.rs` | | 0 (`rng` parametresi kullanılmıyor) | Hayır | |
 
 † KZG'de `commit` ve `commit_lagrange`, `Blind` argümanını yok sayar. Bu değerler proof byte'larına
-girmez; yalnızca sıralı RNG'yi ilerletir.
+girmez.
+
+"Thread'e bağlı mı" sütunu stok kodu, "Durum" bu repodaki kodu anlatır.
 
 ## Bulgular
 
 1. **Thread sayısına bağlı tek nokta 9 numara.** Stok kod thread başına bir alt seed çekiyordu. Bu hem
    polinomu hem de sonraki çekimlerin RNG konumunu değiştiriyordu. KZG'de sonraki çekimler (10, 11) proof'a
    girmediği için gözlenen farkın tamamı `random_poly`'den geliyor.
-2. **Diğer noktalar sabit sırada çekiliyor.** Sütunlar `BTreeSet` ile geziliyor; `HashSet` yalnızca üyelik testi
-   için kullanılıyor. Kesintisiz çalışmada tekrar üretilebilirler, ama resume için yeterli değiller: aşama
-   ortasından devam etmek RNG'nin iç durumunu gerektirir. 2. haftada 1, 3, 5, 7 ve 8 numaranın
-   konum indeksli olması bu yüzden zorunlu.
+2. **Diğer noktalar stokta sabit sırada çekiliyordu.** Kesintisiz çalışmada tekrar üretilebilirdiler, ama aşama
+   ortasından devam etmek RNG'nin iç durumunu gerektirirdi. Artık hepsi konum indeksli: prover, çağıranın
+   RNG'sinden başta yalnızca 32 byte'lık bir anahtar çeker ve bütün maskeler `(anahtar, etiket, satır)`
+   üçlüsünden türer. `prover_draws_only_the_key` testi bunu denetler.
 3. **Prover dışındaki `OsRng`:** `kzg/strategy.rs` içindeki kullanım toplu doğrulamaya (verifier) ait;
    `ParamsKZG::new` ise SRS üretimine. Proof byte'larını etkilemezler.
 
@@ -43,5 +45,16 @@ girmez; yalnızca sıralı RNG'yi ilerletir.
   değişmiş yeni bir ReProve sürümü) aynı K'yı alır ve aynı maskeleri farklı polinomlarda kullanırdı.
 - **Etikete `circuit: u16` eklendi.** `(aşama, tür, sütun)` 48 bit; çok devreli proof'ta iki devrenin aynı sütunu
   aynı maskeyi alırdı. Kalan 16 bit devre indeksi oldu.
-- **Geçiş köprüsü:** Vanishing kaynağı şimdilik anahtarını çağıranın RNG'sinden çektiği 32 byte'tan alıyor.
-  Böylece `create_proof` imzası değişmedi. Tüm noktalar dönüşünce doğrudan K kullanılacak.
+- **Anahtar RNG üzerinden geçiyor.** `create_proof` imzası değişmesin diye prover, K'yı doğrudan almaz;
+  K'dan başlatılan RNG'nin ilk 32 byte'ını anahtar olarak kullanır. Sonuç yine yalnızca K'ya bağlıdır.
+
+## Maske tekrarına karşı denetim
+
+Konum indeksli türetmede yanlış bir etiket, iki polinomun aynı maskeyi almasına yol açar ve gizliliği zayıflatır.
+`audit` özelliği açıkken aynı `(etiket, indeks)` ikinci kez istenirse program durur:
+
+```bash
+cargo test --release -p reprove-halo2 --features audit
+```
+
+Test devresinde 1 ve 3 devreli proof'larda tekrar bulunmadı. Bu bir ispat değildir; yalnızca çalıştırılan devreleri kapsar.

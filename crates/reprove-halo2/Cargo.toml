@@ -9,5 +9,10 @@ description = "ReProve experiments on the PSE halo2 fork."
 blake2b_simd = "1"
 halo2_proofs = { path = "../../halo2/halo2_proofs" }
 halo2curves = { version = "0.7.0", default-features = false }
+rand_core = { version = "0.6", default-features = false }
 rayon = "1.8"
 reprove-rand = { path = "../reprove-rand" }
+
+[features]
+# Check that no blinding value is used twice in a proof.
+audit = ["reprove-rand/audit"]
