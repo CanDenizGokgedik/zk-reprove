@@ -1,0 +1,247 @@
+//! Position-indexed blinding randomness.
+//!
+//! Every blinding value is a function of `(job key, label, index)` only, so the
+//! order, chunking and thread on which values are produced cannot affect them.
+//!
+//! * Job key: `K = PRF(seed; scheme, pp, vk, x, H(w))`, with keyed BLAKE2b as the PRF.
+//! * Value: `r = ChaCha20(key = K, stream = label)`, 64-byte block number `index`,
+//!   reduced modulo the field order.
+
+use ff::FromUniformBytes;
+use rand_chacha::ChaCha20Rng;
+use rand_core::{RngCore, SeedableRng};
+use zeroize::Zeroizing;
+
+/// Version of the derivation *and* of the label assignment. It is bound into the job
+/// key, so changing where a value is used can never reuse an old value elsewhere.
+/// Bump it whenever a label's meaning changes.
+pub const SCHEME_VERSION: u32 = 1;
+
+const PERSONAL: &[u8; 16] = b"ReProve-job-key\0";
+
+/// 32-bit ChaCha words per field element (64 bytes, exactly one ChaCha block).
+const WORDS_PER_ELEMENT: u128 = 16;
+
+/// Secret seed of a proving job. Must never be written to a checkpoint in the clear.
+pub struct Seed(Zeroizing<[u8; 32]>);
+
+impl Seed {
+    pub fn new(bytes: [u8; 32]) -> Self {
+        Self(Zeroizing::new(bytes))
+    }
+}
+
+/// What a value blinds. Discriminants are part of the derivation: never renumber
+/// them without bumping [`SCHEME_VERSION`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum BlindKind {
+    /// Coefficients of the vanishing argument's random polynomial.
+    VanishingRandomPoly = 1,
+    /// Sequential stream for prover code that still consumes an `RngCore`.
+    SequentialRng = 255,
+}
+
+/// Names one independent sequence of values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Label {
+    /// Prover phase, numbered as in the randomness audit.
+    pub phase: u8,
+    pub kind: BlindKind,
+    /// Circuit index within a multi-circuit proof.
+    pub circuit: u16,
+    /// Column, lookup, shuffle or permutation-set index.
+    pub column: u32,
+}
+
+impl Label {
+    /// Injective packing into the 64-bit ChaCha stream id.
+    fn stream_id(self) -> u64 {
+        (self.phase as u64) << 56
+            | (self.kind as u64) << 48
+            | (self.circuit as u64) << 32
+            | self.column as u64
+    }
+}
+
+/// Position-indexed source of randomness.
+///
+/// The key is wiped on drop. `ChaCha20Rng` does not wipe its own state, so short-lived
+/// copies remain in memory; reading process memory is outside the threat model.
+pub struct RandomnessSource {
+    key: Zeroizing<[u8; 32]>,
+}
+
+impl RandomnessSource {
+    /// Derives the job key. `x` is the canonical encoding of the public inputs.
+    pub fn derive(
+        seed: &Seed,
+        pp_digest: &[u8; 32],
+        vk_digest: &[u8; 32],
+        x: &[u8],
+        w_digest: &[u8; 32],
+    ) -> Self {
+        // `x` is the only variable-length field and comes last, so the encoding is injective.
+        let hash = blake2b_simd::Params::new()
+            .hash_length(32)
+            .personal(PERSONAL)
+            .key(&seed.0[..])
+            .to_state()
+            .update(&SCHEME_VERSION.to_le_bytes())
+            .update(pp_digest)
+            .update(vk_digest)
+            .update(w_digest)
+            .update(x)
+            .finalize();
+        let mut key = Zeroizing::new([0u8; 32]);
+        key.copy_from_slice(hash.as_bytes());
+        Self { key }
+    }
+
+    /// Uses an already uniform secret key directly.
+    pub fn from_key(key: [u8; 32]) -> Self {
+        Self {
+            key: Zeroizing::new(key),
+        }
+    }
+
+    /// The value at `index` of the sequence named by `label`.
+    pub fn field_at<F: FromUniformBytes<64>>(&self, label: Label, index: u64) -> F {
+        next(&mut self.rng_at(label, index))
+    }
+
+    /// Writes the values at `start, start + 1, ...` into `out`. Same values as repeated
+    /// [`Self::field_at`], without the cost of a seek per element.
+    pub fn fill<F: FromUniformBytes<64>>(&self, label: Label, start: u64, out: &mut [F]) {
+        let mut rng = self.rng_at(label, start);
+        out.iter_mut().for_each(|v| *v = next(&mut rng));
+    }
+
+    /// A sequential generator for prover code not yet converted to indexed access.
+    /// Reproducible only as long as that code draws in a fixed order.
+    pub fn sequential_rng(&self) -> ChaCha20Rng {
+        self.rng_at(
+            Label {
+                phase: 0,
+                kind: BlindKind::SequentialRng,
+                circuit: 0,
+                column: 0,
+            },
+            0,
+        )
+    }
+
+    fn rng_at(&self, label: Label, index: u64) -> ChaCha20Rng {
+        let mut rng = ChaCha20Rng::from_seed(*self.key);
+        rng.set_stream(label.stream_id());
+        rng.set_word_pos(index as u128 * WORDS_PER_ELEMENT);
+        rng
+    }
+}
+
+fn next<F: FromUniformBytes<64>>(rng: &mut ChaCha20Rng) -> F {
+    let mut bytes = Zeroizing::new([0u8; 64]);
+    rng.fill_bytes(&mut bytes[..]);
+    F::from_uniform_bytes(&bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ff::PrimeField;
+    use halo2curves::bn256::Fr;
+    use rayon::prelude::*;
+    use std::collections::HashSet;
+
+    const L: Label = Label {
+        phase: 5,
+        kind: BlindKind::VanishingRandomPoly,
+        circuit: 0,
+        column: 0,
+    };
+
+    fn source() -> RandomnessSource {
+        RandomnessSource::derive(&Seed::new([7; 32]), &[1; 32], &[2; 32], b"x", &[3; 32])
+    }
+
+    #[test]
+    fn same_input_same_output() {
+        for i in [0, 1, 3, 4, 1000, u32::MAX as u64 + 5, u64::MAX] {
+            assert_eq!(source().field_at::<Fr>(L, i), source().field_at::<Fr>(L, i));
+        }
+    }
+
+    #[test]
+    fn labels_and_indices_are_separated() {
+        let s = source();
+        let labels = [
+            L,
+            Label { phase: 6, ..L },
+            Label {
+                kind: BlindKind::SequentialRng,
+                ..L
+            },
+            Label { circuit: 1, ..L },
+            Label { column: 1, ..L },
+        ];
+        let seen: HashSet<_> = labels
+            .iter()
+            .flat_map(|&l| (0..256).map(move |i| (l, i)))
+            .map(|(l, i)| s.field_at::<Fr>(l, i).to_repr().as_ref().to_vec())
+            .collect();
+        assert_eq!(seen.len(), labels.len() * 256);
+    }
+
+    #[test]
+    fn every_job_input_changes_the_key() {
+        let d = |s, pp, vk, x: &[u8], w| {
+            *RandomnessSource::derive(&Seed::new([s; 32]), &[pp; 32], &[vk; 32], x, &[w; 32]).key
+        };
+        let keys = HashSet::from([
+            d(0, 0, 0, b"", 0),
+            d(1, 0, 0, b"", 0),
+            d(0, 1, 0, b"", 0),
+            d(0, 0, 1, b"", 0),
+            d(0, 0, 0, b"\0", 0),
+            d(0, 0, 0, b"", 1),
+        ]);
+        assert_eq!(keys.len(), 6);
+    }
+
+    #[test]
+    fn access_order_and_chunking_do_not_matter() {
+        let s = source();
+        let n = 1000;
+        let mut sequential = vec![Fr::default(); n];
+        s.fill(L, 0, &mut sequential);
+
+        for i in (0..n).rev() {
+            assert_eq!(s.field_at::<Fr>(L, i as u64), sequential[i]);
+        }
+        for chunk in [1, 3, 7, 64, 333, 1000] {
+            let mut parallel = vec![Fr::default(); n];
+            parallel
+                .par_chunks_mut(chunk)
+                .enumerate()
+                .for_each(|(c, out)| s.fill(L, (c * chunk) as u64, out));
+            assert_eq!(parallel, sequential, "chunk size {chunk}");
+        }
+    }
+
+    /// Pins the derivation across versions and architectures. The expected values were
+    /// computed independently with Python's `hashlib.blake2b` and OpenSSL's `chacha20`.
+    #[test]
+    fn golden_vector() {
+        let hex = |i| -> String {
+            let repr = source().field_at::<Fr>(L, i).to_repr();
+            repr.as_ref().iter().map(|b| format!("{b:02x}")).collect()
+        };
+        assert_eq!(
+            [hex(0), hex(12345)],
+            [
+                "9f85b3d5d438c9351d8876cf1addc16090d1c4fd29c02ef4304b98471b7ff800",
+                "b0c9b6dddbfd8f76aa096cf0cf07f9b3f450b6492bf26513cfaf8cd1b384742a",
+            ]
+        );
+    }
+}

@@ -1,0 +1,8 @@
+[workspace]
+members = ["crates/reprove-rand", "crates/reprove-halo2"]
+exclude = ["halo2", "halo2-stream"]
+resolver = "2"
+
+# Proving in an unoptimised build is unusably slow.
+[profile.dev]
+opt-level = 3

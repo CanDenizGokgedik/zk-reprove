@@ -1,0 +1,13 @@
+[package]
+name = "reprove-halo2"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "ReProve experiments on the PSE halo2 fork."
+
+[dependencies]
+blake2b_simd = "1"
+halo2_proofs = { path = "../../halo2/halo2_proofs" }
+halo2curves = { version = "0.7.0", default-features = false }
+rayon = "1.8"
+reprove-rand = { path = "../reprove-rand" }

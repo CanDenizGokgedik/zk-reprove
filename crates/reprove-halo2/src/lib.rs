@@ -1,0 +1,251 @@
+//! Experiment harness: one circuit that exercises every blinding site of the prover,
+//! proved from a fixed job key under a chosen thread count.
+
+use blake2b_simd::Params as Blake2b;
+use halo2_proofs::{
+    circuit::{Layouter, SimpleFloorPlanner, Value},
+    plonk::{
+        create_proof, keygen_pk, keygen_vk, verify_proof_multi, Advice, Challenge, Circuit, Column,
+        ConstraintSystem, ErrorFront, FirstPhase, Instance, ProvingKey, SecondPhase, Selector,
+        TableColumn,
+    },
+    poly::{
+        commitment::Params,
+        kzg::{
+            commitment::{KZGCommitmentScheme, ParamsKZG},
+            multiopen::{ProverSHPLONK, VerifierSHPLONK},
+            strategy::SingleStrategy,
+        },
+        Rotation,
+    },
+    transcript::{
+        Blake2bRead, Blake2bWrite, Challenge255, TranscriptReadBuffer, TranscriptWriterBuffer,
+    },
+};
+use halo2curves::{
+    bn256::{Bn256, Fr, G1Affine},
+    ff::PrimeField,
+};
+use reprove_rand::{RandomnessSource, Seed};
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    a: Column<Advice>,
+    b: Column<Advice>,
+    /// Second-phase column: `c = a * challenge`.
+    c: Column<Advice>,
+    instance: Column<Instance>,
+    table: TableColumn,
+    q: Selector,
+    challenge: Challenge,
+}
+
+/// Two-phase advice, a lookup (`a` in range), a permutation argument (copies and the
+/// public input) and a shuffle (`b` is `a` reversed).
+#[derive(Clone)]
+pub struct AllArguments {
+    k: u32,
+    offset: Option<u64>,
+}
+
+impl AllArguments {
+    fn rows(&self) -> usize {
+        1 << (self.k - 1)
+    }
+
+    fn value(&self, row: usize) -> Option<u64> {
+        self.offset
+            .map(|o| (row as u64 * 7 + o) % self.rows() as u64)
+    }
+}
+
+impl Circuit<Fr> for AllArguments {
+    type Config = Config;
+    type FloorPlanner = SimpleFloorPlanner;
+
+    fn without_witnesses(&self) -> Self {
+        Self {
+            k: self.k,
+            offset: None,
+        }
+    }
+
+    fn configure(meta: &mut ConstraintSystem<Fr>) -> Config {
+        let [a, b] = [(); 2].map(|_| meta.advice_column_in(FirstPhase));
+        let challenge = meta.challenge_usable_after(FirstPhase);
+        let c = meta.advice_column_in(SecondPhase);
+        let instance = meta.instance_column();
+        let table = meta.lookup_table_column();
+        let q = meta.complex_selector();
+        meta.enable_equality(a);
+        meta.enable_equality(b);
+        meta.enable_equality(instance);
+
+        meta.create_gate("c = a * challenge", |meta| {
+            let q = meta.query_selector(q);
+            let a = meta.query_advice(a, Rotation::cur());
+            let c = meta.query_advice(c, Rotation::cur());
+            let challenge = meta.query_challenge(challenge);
+            vec![q * (c - a * challenge)]
+        });
+        meta.lookup("a in range", |meta| {
+            let q = meta.query_selector(q);
+            let a = meta.query_advice(a, Rotation::cur());
+            vec![(q * a, table)]
+        });
+        meta.shuffle("b permutes a", |meta| {
+            let q = meta.query_selector(q);
+            let a = meta.query_advice(a, Rotation::cur());
+            let b = meta.query_advice(b, Rotation::cur());
+            vec![(q.clone() * a, q * b)]
+        });
+
+        Config {
+            a,
+            b,
+            c,
+            instance,
+            table,
+            q,
+            challenge,
+        }
+    }
+
+    fn synthesize(&self, cfg: Config, mut layouter: impl Layouter<Fr>) -> Result<(), ErrorFront> {
+        let rows = self.rows();
+        let value = |row| self.value(row).map_or(Value::unknown(), Value::known);
+        let challenge = layouter.get_challenge(cfg.challenge);
+
+        layouter.assign_table(
+            || "range",
+            |mut table| {
+                for i in 0..rows {
+                    table.assign_cell(|| "", cfg.table, i, || Value::known(Fr::from(i as u64)))?;
+                }
+                Ok(())
+            },
+        )?;
+        let first = layouter.assign_region(
+            || "main",
+            |mut region| {
+                let mut cells = Vec::with_capacity(rows);
+                for i in 0..rows {
+                    cfg.q.enable(&mut region, i)?;
+                    let v = value(i).map(Fr::from);
+                    cells.push(region.assign_advice(|| "a", cfg.a, i, || v)?);
+                    region.assign_advice(|| "c", cfg.c, i, || v * challenge)?;
+                }
+                for (i, cell) in cells.iter().rev().enumerate() {
+                    cell.copy_advice(|| "b", &mut region, cfg.b, i)?;
+                }
+                Ok(cells[0].cell())
+            },
+        )?;
+        layouter.constrain_instance(first, cfg.instance, 0)
+    }
+}
+
+/// Fixed proving inputs, plus the blinding seed.
+pub struct Job {
+    params: ParamsKZG<Bn256>,
+    pk: ProvingKey<G1Affine>,
+    circuit: AllArguments,
+    instances: Vec<Vec<Vec<Fr>>>,
+    seed: Seed,
+}
+
+impl Job {
+    /// The SRS secret is derived from a constant: test use only.
+    pub fn new(k: u32, seed: [u8; 32]) -> Self {
+        let srs_rng = RandomnessSource::from_key([0x5a; 32]).sequential_rng();
+        let params = ParamsKZG::<Bn256>::setup(k, srs_rng);
+        let circuit = AllArguments { k, offset: Some(3) };
+        let vk = keygen_vk(&params, &circuit).expect("keygen_vk");
+        let pk = keygen_pk(&params, vk, &circuit).expect("keygen_pk");
+        let x = Fr::from(circuit.value(0).unwrap());
+        Self {
+            params,
+            pk,
+            circuit,
+            instances: vec![vec![vec![x]]],
+            seed: Seed::new(seed),
+        }
+    }
+
+    fn source(&self) -> RandomnessSource {
+        let mut pp = Vec::new();
+        self.params.write(&mut pp).expect("write to Vec");
+        let x: Vec<u8> = self.instances[0][0]
+            .iter()
+            .flat_map(|v| v.to_repr().as_ref().to_vec())
+            .collect();
+        let witness: Vec<u8> = (0..self.circuit.rows())
+            .flat_map(|i| self.circuit.value(i).unwrap().to_le_bytes())
+            .collect();
+        RandomnessSource::derive(
+            &self.seed,
+            &digest(&pp),
+            &digest(self.pk.get_vk().transcript_repr().to_repr().as_ref()),
+            &x,
+            &digest(&witness),
+        )
+    }
+
+    /// Proves on a dedicated pool of `threads` threads.
+    pub fn prove(&self, threads: usize) -> Vec<u8> {
+        let rng = self.source().sequential_rng();
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .expect("thread pool")
+            .install(|| {
+                let mut transcript = Blake2bWrite::<_, G1Affine, Challenge255<_>>::init(vec![]);
+                create_proof::<KZGCommitmentScheme<Bn256>, ProverSHPLONK<'_, Bn256>, _, _, _, _>(
+                    &self.params,
+                    &self.pk,
+                    &[self.circuit.clone()],
+                    &self.instances,
+                    rng,
+                    &mut transcript,
+                )
+                .expect("create_proof");
+                transcript.finalize()
+            })
+    }
+
+    /// Checks a proof with the fork's verifier, which ReProve does not modify.
+    pub fn verify(&self, proof: &[u8]) -> bool {
+        self.verify_with(proof, &self.instances)
+    }
+
+    /// As [`Self::verify`], against a different public input.
+    pub fn verify_for_input(&self, proof: &[u8], x: u64) -> bool {
+        self.verify_with(proof, &[vec![vec![Fr::from(x)]]])
+    }
+
+    fn verify_with(&self, proof: &[u8], instances: &[Vec<Vec<Fr>>]) -> bool {
+        let mut transcript = Blake2bRead::<_, G1Affine, Challenge255<_>>::init(proof);
+        verify_proof_multi::<
+            KZGCommitmentScheme<Bn256>,
+            VerifierSHPLONK<Bn256>,
+            _,
+            _,
+            SingleStrategy<_>,
+        >(
+            &self.params.verifier_params(),
+            self.pk.get_vk(),
+            instances,
+            &mut transcript,
+        )
+    }
+}
+
+fn digest(data: &[u8]) -> [u8; 32] {
+    let hash = Blake2b::new().hash_length(32).hash(data);
+    hash.as_bytes().try_into().expect("32-byte digest")
+}
+
+/// Hex digest identifying a proof.
+pub fn proof_hash(proof: &[u8]) -> String {
+    digest(proof).iter().map(|b| format!("{b:02x}")).collect()
+}
