@@ -59,8 +59,8 @@ Witness üretimi belirlenimci değilse (sırası değişen bir `HashMap`, devre 
 ama polinomlar değişir. Aynı maskeler farklı polinomlarda kullanılır; iki çalışmanın çıktısını gören biri bunların
 farkını hesaplayabilir. Aynı şeye donanım hatası da yol açabilir.
 
-MAC'i geçerli bir checkpoint'te etiketin tutmaması tam olarak bunu gösterir. `Resumed::diverged` bu durumda doğru
-olur; o proof **yayımlanmamalı**, iş yeni seed'le baştan yapılmalıdır. Checkpoint yoksa ya da silindiyse sapma fark
+MAC'i geçerli bir checkpoint'te etiketin tutmaması tam olarak bunu gösterir. Prover o anda `Error::Diverged`
+ile durur ve checkpoint'e dokunmaz; böylece sonraki her çalışma da durur. İş yeni seed'le baştan yapılmalıdır. Checkpoint yoksa ya da silindiyse sapma fark
 edilmez. Bu denetim bir güvenlik ağıdır, varsayım 6'nın yerini tutmaz.
 
 ## Kapsam dışı

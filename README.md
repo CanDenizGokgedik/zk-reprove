@@ -80,7 +80,7 @@ let job = Job::new(&params, &digest, &pk, &circuits, &instances, &secret_inputs,
 
 // Killed at any point, the same call continues where it stopped.
 let run = job.prove_resumable("job.ckpt".as_ref(), |_| {})?;
-assert!(!run.diverged && job.verify(&run.proof));
+assert!(job.verify(&run.proof));
 reprove_checkpoint::write_file("job.proof".as_ref(), &run.proof)?;
 job.discard_checkpoint("job.ckpt".as_ref())?;
 ```

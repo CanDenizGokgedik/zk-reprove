@@ -9,7 +9,7 @@ indeksli olduğu için n'inci çağrının girdisi aynı işin her çalışması
    beklemez.
 2. Devam ederken prover baştan çalışır; witness, maskeler, polinomlar ve transcript yeniden türetilir.
 3. n'inci çağrıda polinomun etiketi (anahtarlı hash) yeniden hesaplanır. Kayıttakiyle aynıysa MSM atlanır.
-   Değilse o kayıt ve sonrası atılır, commitment yeniden hesaplanır.
+   Değilse iş durur (aşağıda).
 
 Commitment'lar için halo2 prover'ında değişiklik yapılmadı. Transcript kaydına da gerek kalmadı: commitment'lar aynı olduğu
 için transcript kendiliğinden aynı çıkar.
@@ -61,7 +61,7 @@ Proof güvenle saklandıktan sonra `discard_checkpoint` işin bütün dosyaları
 geçici dosyalar da buna dahildir. Aynı yoldaki başka bir işin dosyalarına dokunmaz.
 
 Bir etiketin tutmaması, aynı işin önceki çalışmasının farklı bir polinoma aynı maskelerle taahhüt verdiğini gösterir.
-`Resumed::diverged` bunu bildirir; o proof yayımlanmamalıdır ([security.md](security.md)).
+İş `Error::Diverged` ile durur, checkpoint olduğu gibi kalır ([security.md](security.md)).
 
 ## Checkpoint dosyasında ne var
 
