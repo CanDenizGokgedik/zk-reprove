@@ -91,7 +91,7 @@ cargo run --release -p reprove-halo2 --bin resume -- --seed /tmp/job.seed 16 8 /
 | `spec` | TLA+ model of checkpoint and resume |
 | `patches` | The change ReProve makes to the halo2 fork |
 
-The documents in `docs` are in Turkish.
+[docs/paper.md](docs/paper.md) is a working draft in English. The other documents in `docs` are in Turkish.
 
 ## License
 

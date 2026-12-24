@@ -1,0 +1,158 @@
+# ReProve: Reproducible and Resumable Zero-Knowledge Proving
+
+> Working draft. Entries marked **[check]** have not been verified against the cited source.
+
+## Abstract
+
+Zero-knowledge provers run for a long time and get interrupted. Restarting wastes the work done so far, and resuming
+is delicate: the blinding values that hide the witness must be neither lost, nor stored in the clear, nor mixed with
+fresh ones. We describe ReProve, a change to the PSE halo2 prover (KZG, SHPLONK) after which a job stopped at any point
+finishes with the same proof, byte for byte, as an uninterrupted run. It may continue with another thread count, with
+the SRS in memory or on disk and, on the two small circuits we tested, on another CPU architecture. Every blinding
+value is a function of a secret job key and its position, so checkpoints hold no randomness. The proof format and the
+verifier are unchanged. On a Poseidon Merkle membership circuit with 2^18 rows, checkpoints add 8% to the proving time.
+Resuming takes 52% of a restart once the quotient polynomial is done and 16% at the very end, but still 86% before the
+quotient starts. A TLA+ model of the checkpoint logic holds for all interleavings of two processes with crashes and a
+tampered disk, within small bounds.
+
+## 1. Introduction
+
+A prover that is killed today starts over. Ordinary checkpointing does not carry over directly, for two reasons.
+
+1. **Randomness.** By the time a prover stops, blinding values are already part of polynomials and commitments. If a
+   resumed run used some old and some new values, or the same values on different polynomials, it could reveal
+   relations between them. Storing them instead puts secrets on disk.
+2. **Reproducibility.** Stock PSE halo2 gives a different proof for each thread count, even from a fixed seed, so a
+   run cannot be repeated on a machine with a different number of cores.
+
+ReProve makes the whole proof a deterministic function of a secret seed and the job's inputs. Resuming is then
+repetition with shortcuts: finished work is looked up instead of computed, and the result cannot differ.
+
+Contributions:
+
+- An audit of where the prover uses randomness. Only one of twelve sites depended on the thread count (Section 3).
+- Position-indexed derivation of every blinding value, without changing the protocol or the verifier (Section 4).
+- Checkpoints after every commitment and every part of the quotient polynomial (Section 5).
+- A model-checked description of the checkpoint logic (Section 6).
+- Measurements of time and memory, including where resuming does not pay off (Section 7).
+
+## 2. Setting
+
+A job is a seed, public parameters, a circuit, public inputs and a witness. The process may die at any moment and be
+started again, elsewhere, or twice at once. Files may be damaged, deleted, rolled back or swapped with another job's.
+The seed and the process memory are out of the attacker's reach. Fault injection and side channels are out of scope.
+
+We want: (P1) the same proof for the same job; (P2) independence from threads, memory mode and architecture; (P3) no
+randomness on disk; (P4) any number of resumes giving the same proof; (P5) an unchanged verifier; (P6) unusable files
+refused, at the cost of time only.
+
+## 3. Randomness in the prover
+
+We searched the prover for every use of its generator ([randomness-audit.md](randomness-audit.md)). Eleven sites draw
+values. Ten draw them in a fixed order. The eleventh, the random polynomial of the vanishing argument, takes one sub-seed
+per thread and so depends on the thread count. The multi-opening step, the twelfth, draws nothing.
+
+With one seed and 1, 2, 3, 4 and 8 threads, stock halo2 gave five different proofs at each of k = 8, 10 and 12.
+ReProve gives one.
+
+## 4. Position-indexed randomness
+
+    K = PRF(seed; version, H(pp), H(vk), H(w), x)
+    r = ChaCha20(K', stream = label, block = index) mod p
+
+K' is a key drawn from K. The label names the phase, the kind of value, the circuit and the column. The index is the
+row. Any thread can compute any value at any time. Binding the verifying key and the scheme version into K keeps two
+circuits, or two versions of the software, from using the same masks for different polynomials.
+
+[security.md](security.md) argues that these proofs hide the witness as stock proofs do. The argument needs one property
+from the application: the hashed witness must determine everything the circuit assigns. If it does not, two runs of one
+job use the same masks on different polynomials. ReProve notices this when an authentic checkpoint disagrees with the
+run, and reports it.
+
+## 5. Checkpoints
+
+**Commitments.** The prover computes its commitments through one interface. We wrap it: each result is stored with a
+keyed hash of the committed polynomial. A resumed run repeats witness generation, transforms and transcript, and at each
+commitment compares the hash and skips the multi-scalar multiplication. The transcript needs no storage.
+
+**Quotient.** The quotient polynomial is the costliest remaining step. We evaluate it on independent cosets of size n, as
+many as the polynomial has pieces of length n. For the Merkle circuit that is five instead of the eight in the usual
+power-of-two domain. Each part is kept in its own file, encrypted and bound to the job, the part's number and all
+commitments before it.
+
+**Memory.** Because parts are computed one at a time, the proving key no longer needs its polynomials over the extended
+domain. They are derived per part and dropped.
+
+**Files.** Writes go to a temporary file that is synced and renamed. Checkpoints carry a MAC. A file that is damaged or
+belongs to another job is moved aside, and the job starts over.
+
+## 6. Model
+
+The TLA+ model ([model.md](model.md)) covers opening, extending, saving and rejecting checkpoints, and the quotient
+files. Two processes share a path, for one or two jobs. They can be killed between any two steps, and the disk can be
+damaged or rolled back. TLC finds no violation of the following within the bounds given there:
+
+- a proof contains only its own job's values;
+- every intact checkpoint is a prefix of its job's commitments;
+- every process finishes once interruptions stop.
+
+Overwriting the file in place, or dropping both the job check and the hashes, produces counterexamples. Dropping the job
+check alone does not: the hashes suffice. The link between model and code is manual.
+
+## 7. Evaluation
+
+Apple M1, 8 threads, 16 GB; medians of three runs. The main circuit proves batched Merkle membership (Poseidon with
+circomlib's parameters, depth 20).
+
+**Correctness.** We interrupted jobs after every save and continued with other thread counts, across memory modes, and
+between x86-64 and ARM64 in both directions; from two processes at once; from damaged and foreign files; and by killing
+a real process repeatedly. The result was always the reference proof. These tests use small circuits (k = 8 and 11).
+
+**Time.** Times relative to a restart without checkpoints:
+
+| | k = 14 | k = 16 | k = 18 |
+|---|---|---|---|
+| Proof without checkpoints | 0.50 s | 1.89 s | 7.27 s |
+| Overhead of writing checkpoints | +30% | +5% | +8% |
+| Interrupted before the quotient | 105% | 82% | 86% |
+| Two of five quotient parts done | 82% | 67% | 87% |
+| Quotient done | 58% | 46% | 52% |
+| Interrupted at the very end | 15% | 15% | 16% |
+
+The numbers carry a few points of noise. At k = 20 a proof took 32 s, but the machine was swapping, so we do not draw
+conclusions from that run. See [resume.md](resume.md) for all measurements.
+
+Resuming before the quotient saves little, since only the multi-scalar multiplications are skipped. Small jobs may gain
+nothing from an early checkpoint.
+
+**Randomness.** Filling the random polynomial, the only site that draws n values, takes 1-11% longer than in stock halo2.
+At k = 20 with 8 threads that is about 6 ms of a 32 s proof.
+
+**Memory.** Peak memory at k = 20 fell from 4.6 GB to 1.6 GB, and by the same 64% at k = 14, 16 and 18. The price is
+time: 11% at k = 14. Streaming the SRS lowers the peak by a further 7-8%.
+
+## 8. Limitations
+
+- One prover, one commitment scheme and two circuits. No comparison with other resumable provers.
+- All times come from one laptop. Architecture independence was tested at k = 8 and 11 only.
+- Power loss was not tested, only killed processes.
+- The security argument and the code have not been independently reviewed.
+
+## 9. Related work
+
+All entries come from the project's design notes and need to be read again before publication.
+
+- *Resettable Non-Interactive Zero-Knowledge: Attacks and Defenses*, ePrint 2026/1036 **[check]**: defines resets and
+  derives the prover's randomness from its inputs. We could not access the text; how our derivation relates to its
+  compiler is open.
+- HC-STARK **[check]**: byte-identical resume after a crash, in a configuration without zero knowledge.
+- Vega **[check]**: equal proofs across implementations given equal randomness.
+- push0 **[check]**: reassignment of proving jobs between machines.
+- CRIU **[check]**: checkpoints of whole processes.
+- FSCQ and Perennial **[check]**: verified crash safety for storage systems.
+
+## 10. Conclusion
+
+Once randomness depends on position instead of order, resuming a zero-knowledge prover becomes repeating it. That
+removes the question of which old and new values may be mixed, at a cost of a few percent for larger circuits. The gain
+is substantial only from the quotient on; making earlier interruptions cheaper is the main open problem.
