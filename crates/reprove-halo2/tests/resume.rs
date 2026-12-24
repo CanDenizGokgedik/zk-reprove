@@ -175,7 +175,11 @@ fn handoff_dir(circuit: &str) -> PathBuf {
 }
 
 fn write_handoff<C: Workload>(circuit: &str, job: &ProvingJob<C>) {
-    for (i, (saved, files)) in snapshots(job).1.iter().enumerate() {
+    write_files(circuit, &snapshots(job).1);
+}
+
+fn write_files(circuit: &str, all: &[(Saved, Files)]) {
+    for (i, (saved, files)) in all.iter().enumerate() {
         let name = match saved {
             Saved::Commitments(n) => format!("{i:02}-commitments-{n}"),
             Saved::QuotientPart(n) => format!("{i:02}-part-{n}"),
@@ -208,12 +212,20 @@ fn read_handoff(circuit: &str) -> Vec<(Saved, Files)> {
     dirs.iter().map(|d| (saved(d), read_dir(d))).collect()
 }
 
+/// Size of the job that is handed over only once, halfway through the quotient.
+const LARGE_K: u32 = 16;
+/// Its proof, as made on an Apple M1. Changes with `SCHEME_VERSION`.
+const LARGE_PROOF: &str = "7a37a1925df8c3d4a479d2fefcd9de1961674a199d2bdc96221fa0b142d6db32";
+
 /// E4, first half. CI runs the second half on the other architecture.
 #[test]
 #[ignore = "needs HANDOFF_DIR"]
 fn handoff_write() {
     write_handoff("all-arguments", &Job::new(K, SEED));
     write_handoff("merkle", &MerkleJob::new(MIN_K, SEED));
+    let (_, mut all) = snapshots(&MerkleJob::new(LARGE_K, SEED));
+    all.retain(|(saved, _)| *saved == Saved::QuotientPart(2));
+    write_files("merkle-large", &all);
     let arch = handoff_dir("arch");
     fs::write(arch, std::env::consts::ARCH).unwrap();
 }
@@ -229,6 +241,22 @@ fn handoff_resume() {
     }
     resume_from_each(&Job::new(K, SEED), &read_handoff("all-arguments"));
     resume_from_each(&MerkleJob::new(MIN_K, SEED), &read_handoff("merkle"));
+
+    let job = MerkleJob::new(LARGE_K, SEED);
+    let dir = tempfile::tempdir().unwrap();
+    let [(_, files)] = &read_handoff("merkle-large")[..] else {
+        panic!("one snapshot expected")
+    };
+    for (name, bytes) in files {
+        fs::write(dir.path().join(name), bytes).unwrap();
+    }
+    let run = job
+        .prove_resumable(3, &dir.path().join("job.ckpt"), |_| {})
+        .unwrap();
+    assert!(run.reused > 0 && run.computed > 0);
+    assert_eq!(run.quotient_reused, 3);
+    assert!(job.verify(&run.proof));
+    assert_eq!(proof_hash(&run.proof), LARGE_PROOF);
 }
 
 /// The quotient is reused once it exists, and damage to its file only costs time.
