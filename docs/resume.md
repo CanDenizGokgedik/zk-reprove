@@ -79,43 +79,41 @@ E1 ve E2 ayrıca Merkle devresinde k = 11'de denendi ve aynı sonucu verdi.
 
 ## Maliyet ve kazanç
 
-> Süreler, proving key'in genişletilmiş değerleri bellekte tuttuğu önceki sürüme ait (`a10fd3e`). Bu değerler artık
-> parça başına üretiliyor; proof k = 14'te yaklaşık %10 uzadı ([memory.md](memory.md)).
-
 Apple M1, 8 thread, üç çalıştırmanın ortancası. "Devam" yüzdeleri checkpoint'siz baştan başlamaya göredir.
-Parantez içindeki değer, kesintinin sürenin yaklaşık yüzde kaçında olduğudur.
+Parantez içindeki değer, kesintinin sürenin yaklaşık yüzde kaçında olduğudur. Ölçülen sürüm: `7b66292`.
 
 ### Merkle üyelik devresi
 
 20 seviyeli ağaçta toplu üyelik: gizli kimlikler ve yollar, tek açık kök. Hash, circomlib ile aynı parametreli
 Poseidon (BN254, 8 + 57 tur); yayımlanmış test vektörüyle doğrulandı. 12 commitment, 5 quotient parçası var.
 
-| | k = 14 | k = 16 | k = 18 | k = 20 |
+| | k = 14 | k = 16 | k = 18 | k = 20 † |
 |---|---|---|---|---|
 | Üyelik sayısı | 11 | 46 | 186 | 745 |
 | Quotient dosyaları, toplam | 2,6 MB | 10,5 MB | 41,9 MB | 167,8 MB |
-| Checkpoint'siz | 463 ms | 1683 ms | 6413 ms | 32127 ms |
-| Checkpoint yazarak | +%28 | +%12 | +%8 | +%9 |
-| Quotient başlamadan (%30-33) | %94 | %82 | %80 | %90 |
-| 1/5 parça hazır (%40) | %88 | %77 | %76 | %93 |
-| 2/5 parça hazır (%45) | %82 | %71 | %69 | %78 |
-| 5/5 parça hazır (%60-68) | %63 | %54 | %51 | %52 |
-| En sonda | %17 | %18 | %19 | %19 |
+| Checkpoint'siz | 500 ms | 1890 ms | 7272 ms | 31966 ms |
+| Checkpoint yazarak | +%30 | +%5 | +%8 | +%1 |
+| Quotient başlamadan (%25-31) | %105 | %82 | %86 | %81 |
+| 1/5 parça hazır (%33-39) | %103 | %74 | %84 | %90 |
+| 2/5 parça hazır (%40-48) | %82 | %67 | %87 | %72 |
+| 5/5 parça hazır (%63-74) | %58 | %46 | %52 | %47 |
+| En sonda | %15 | %15 | %16 | %25 |
 
-k = 20 ölçümü gürültülü: iş yaklaşık 4,6 GB bellek kullanıyor ve ölçüm sırasında 16 GB'lık makinede takas (swap) alanı
-büyüdü. 1/5 parçanın 0/5'ten yavaş görünmesi de bunu gösteriyor.
+† k = 20 ölçümü gürültülü: sırasında takas (swap) alanı 1,9 GB'tan 4,5 GB'a çıktı ve yük ortalaması 23'e ulaştı. %1'lik ek
+yük bu yüzden güvenilir değil. Diğer sütunlarda da birkaç puanlık oynama var: k = 18'de 2/5 parçanın 1/5'ten yavaş
+görünmesi bunu gösteriyor.
 
 ### Yapay test devresi
 
 Bütün argümanları (lookup, shuffle, iki faz) içeren devre. 15 commitment, 4 quotient parçası. Yalnızca k = 18
-ölçüldü: checkpoint'siz 6356 ms, checkpoint yazarak +%12, dosyalar 33,6 MB.
+ölçüldü: checkpoint'siz 6878 ms, checkpoint yazarak +%7, dosyalar 33,6 MB.
 
 | Kesinti anı | Devam |
 |---|---|
-| Quotient başlamadan (%39) | %86 |
-| 1/4 parça hazır (%48) | %77 |
-| 2/4 parça hazır (%55) | %69 |
-| 4/4 parça hazır (%70) | %55 |
+| Quotient başlamadan (%35) | %86 |
+| 1/4 parça hazır (%45) | %79 |
+| 2/4 parça hazır (%54) | %82 |
+| 4/4 parça hazır (%71) | %60 |
 | En sonda | %28 |
 
 ### Streaming SRS (Merkle)
@@ -125,27 +123,24 @@ başlamaya göredir.
 
 | | k = 14 | k = 16 |
 |---|---|---|
-| Checkpoint'siz | 824 ms | 2992 ms |
-| Checkpoint yazarak | +%18 | +%18 |
-| Quotient başlamadan (%35) | %80 | %80 |
-| 2/5 parça hazır (%42) | %73 | %78 |
-| 5/5 parça hazır (%52) | %63 | %71 |
-| En sonda | %9 | %10 |
+| Checkpoint'siz | 1113 ms | 3395 ms |
+| Checkpoint yazarak | +%7 | +%11 |
+| Quotient başlamadan (%29-34) | %68 | %82 |
+| 1/5 parça hazır (%35-38) | %70 | %73 |
+| 2/5 parça hazır (%42) | %69 | %66 |
+| 5/5 parça hazır (%53-62) | %56 | %53 |
+| En sonda | %7 | %8 |
 
-Aynı oturumda bellekteki SRS ile k = 16 proof'u 1769 ms sürdü; streaming yaklaşık %70 daha yavaş. Commitment'lar
+Aynı oturumda bellekteki SRS ile k = 16 proof'u 1890 ms sürdü; streaming yaklaşık %80 daha yavaş. Commitment'lar
 daha pahalı olduğu için hepsini atlamak da daha çok kazandırıyor.
 
 ### Yorum
 
-- **Kazanç artık quotient'in ortasında da var** ve her parçayla artıyor. Tek parça quotient'te ortadaki kesinti o
-  ana kadarki quotient işini kaybettiriyordu.
+- **Asıl kazanç quotient bittikten sonra.** Quotient bitince baştan başlamanın yaklaşık yarısı, en sonda k = 14-18'de
+  yaklaşık altıda biri yetiyor. Quotient'in ortasında kazanç genel olarak artıyor ama ölçüm gürültüsüne yakın.
 - **Quotient'ten önceki kazanç sınırlı.** Atlanan yalnızca MSM'ler; FFT'ler ve çarpım polinomları tekrarlanıyor.
-  Daha erken kesintiler bu sürümde ölçülmedi. Önceki sürümde sürenin %16-19'undaki kesintide kazanç yoktu
-  (%96-105).
-- **Quotient bittikten sonraki yüzdeler önceki sürümden biraz yüksek** (Merkle, k = 18: quotient bitince %39 yerine
-  %51, en sonda %16 yerine %19). İki ölçüm ayrı oturumlarda alındı ve quotient sonrası kesinti noktaları birebir aynı
-  değil (6/12 ve 5/12 commitment); farkın nedeni ayrıştırılmadı.
-- **Ek yük k = 18 ve 20'de %8-9.** Küçük işlerde payı daha büyük.
+  k = 14'te bu kesintide devam etmek baştan başlamaktan hızlı değil (%103-105).
+- **Ek yük k = 16 ve 18'de %5-8.** Küçük işlerde payı daha büyük (k = 14'te %30).
 
 ### Parçalı hesabın proof süresine etkisi
 

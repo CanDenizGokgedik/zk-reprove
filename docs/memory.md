@@ -56,7 +56,8 @@ k = 14'te, önceki sürümle dönüşümlü çalıştırılan proof süresinin o
 | Merkle | 1758 → 1951 ms (+%11) | 429 → 477 ms (+%11) |
 | Yapay devre | 1550 → 1709 ms (+%10) | 424 → 458 ms (+%8) |
 
-Bu sürümde daha büyük k için güvenilir süre ölçümü henüz yok.
+Daha büyük k'de iki sürüm dönüşümlü ölçülmedi. Ayrı oturumlardaki ölçümler k = 16'da 1683'e karşı 1890 ms, k = 18'de 6413'e
+karşı 7272 ms verdi (+%12 ve +%13); oturum farkı da buna dahil. Bu sürümün süreleri: [resume.md](resume.md).
 
 ```bash
 cargo run --release -p reprove-halo2 --example memory merkle 14 16 18
