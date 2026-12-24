@@ -64,20 +64,24 @@ Init ==
 -----------------------------------------------------------------------------
 Go(p, to) == pc' = [pc EXCEPT ![p] = to]
 
+Usable(p) == file.kind = "ckpt" /\ (CheckJob => file.job = job[p])
+
 (* Checkpoint::open. Moving a rejected file aside is a separate step: another  *)
 (* process may have replaced the file in between.                              *)
 Open(p) ==
     /\ pc[p] = "idle"
-    /\ LET ok == file.kind = "ckpt" /\ (CheckJob => file.job = job[p])
+    /\ LET ok == Usable(p)
        IN  /\ mem' = [mem EXCEPT ![p] = IF ok THEN file.entries ELSE <<>>]
            /\ Go(p, IF ok \/ file = None THEN "run" ELSE "reject")
     /\ UNCHANGED <<file, parts, written, job, used, crashes, tampers>>
 
+(* Checkpoint::set_aside. If the moved file turns out usable, it is saved back. *)
 Reject(p) ==
     /\ pc[p] = "reject"
     /\ file' = None
-    /\ Go(p, "run")
-    /\ UNCHANGED <<parts, written, job, mem, used, crashes, tampers>>
+    /\ mem' = [mem EXCEPT ![p] = IF Usable(p) THEN file.entries ELSE <<>>]
+    /\ Go(p, IF Usable(p) THEN "save" ELSE "run")
+    /\ UNCHANGED <<parts, written, job, used, crashes, tampers>>
 
 Use(p, value) == used' = [used EXCEPT ![p] = Append(@, value)]
 

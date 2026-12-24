@@ -45,7 +45,8 @@ başka parçaya ait ya da bozulmuş dosya açılmaz ve yalnızca o parça yenide
 "yeniden türetilen değerle karşılaştır" kuralından farklıdır: değer yeniden hesaplanmaz, onu belirleyen girdilerin
 aynı olduğu doğrulanır.
 
-Proof güvenle saklandıktan sonra `discard_checkpoint` bütün dosyaları siler.
+Proof güvenle saklandıktan sonra `discard_checkpoint` işin bütün dosyalarını siler; öldürülen çalışmalardan kalan
+geçici dosyalar da buna dahildir. Aynı yoldaki başka bir işin dosyalarına dokunmaz.
 
 ## Checkpoint dosyasında ne var
 
@@ -53,7 +54,7 @@ Proof güvenle saklandıktan sonra `discard_checkpoint` bütün dosyaları siler
 zaten proof'un parçası. `job_id`, MAC anahtarı ve etiket anahtarı iş anahtarı K'dan türetilir; bu yüzden seed, devre,
 girdi, witness ya da şema sürümü farklıysa checkpoint reddedilir.
 
-Reddedilen dosya silinmez, `<ad>.rejected` olarak kenara alınır ve iş baştan başlar. Checkpoint yazılamazsa proof
+Reddedilen dosya silinmez, `<ad>.rejected.<benzersiz>` olarak kenara alınır ve iş baştan başlar. Checkpoint yazılamazsa proof
 yine tamamlanır, hata `save_error` ile bildirilir.
 
 **Tasarım dokümanından farklar:** HMAC-SHA256 yerine anahtarlı BLAKE2b; aşama sınırı yerine her commitment'tan sonra

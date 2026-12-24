@@ -43,14 +43,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(e) = run.cache_error {
         eprintln!("quotient could not be cached: {e}");
     }
+    let verified = job.verify(&run.proof);
     println!(
         "{} reused={} computed={} quotient_reused={} verified={}",
         proof_hash(&run.proof),
         run.reused,
         run.computed,
         run.quotient_reused,
-        job.verify(&run.proof)
+        verified
     );
+    // Also after a bad proof: a damaged SRS file leaves wrong commitments in the checkpoint.
     job.discard_checkpoint(path.as_ref())?;
+    if !verified {
+        return Err("the proof does not verify; the checkpoint was deleted".into());
+    }
     Ok(())
 }

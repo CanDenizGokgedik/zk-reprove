@@ -21,8 +21,8 @@ aşağıdaki küçük boyutlarda bütün sıralamaları dener.
 
 | Ayar | Kapsam | Beklenen | Farklı durum |
 |---|---|---|---|
-| Safety | 2 süreç, 2 iş, 2 kesinti, 2 müdahale | Geçer | 2.360.938 |
-| Liveness | 2 süreç, 2 iş, 1 kesinti, 1 müdahale | Geçer | 99.588 |
+| Safety | 2 süreç, 2 iş, 2 kesinti, 2 müdahale | Geçer | 2.447.286 |
+| Liveness | 2 süreç, 2 iş, 1 kesinti, 1 müdahale | Geçer | 100.648 |
 | Progress | 1 süreç, 3 kesinti | Geçer | 104 |
 | NoAtomicSave | Dosya yerinde yazılırsa | **Hata:** kesinti kayıtlı ilerlemeyi siler | |
 | NoJobCheck | İş kimliği denetlenmezse | Geçer: etiketler tek başına yeter | 5.788 |
@@ -40,10 +40,11 @@ Hepsi beklendiği gibi çıktı. Hata vermesi gereken iki ayar, modelin bu sorun
 
 ## Bilinen bir yarış
 
-Reddedilen dosya, okunduktan sonra ayrı bir adımda `.rejected` adına taşınır. Arada başka bir süreç geçerli bir
-checkpoint yazarsa taşınan o olur. Model bunun doğruluğu bozmadığını gösteriyor; bedeli o ilerlemenin yeniden
-hesaplanmasıdır. Ayrıca ikinci bir ret, önceki `.rejected` dosyasının üzerine yazar. Bu yüzden farklı işler için ayrı
-yollar kullanın.
+Reddedilen dosya, okunduktan sonra ayrı bir adımda `.rejected.<benzersiz>` adına taşınır. Arada başka bir süreç geçerli bir
+checkpoint yazarsa taşınan o olur. Taşıyan süreç dosyaya yeniden bakar: kendi işine aitse içindekileri devralıp geri
+kaydeder. Başka bir işin dosyasıysa kenarda kalır; o iş çalışmaya devam ettikçe dosyasını yeniden yazar, ama tam o
+sırada kesilirse ilerlemesini yeniden hesaplar. Model bunun proof'u bozmadığını gösteriyor. Yine de farklı işler için
+ayrı yollar kullanın.
 
 ```bash
 spec/check.sh tla2tools.jar   # TLA+ 1.8.0, Java gerekir

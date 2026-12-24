@@ -5,7 +5,7 @@
 //! ```
 //! The associated data is the magic, the version and a caller-supplied context.
 
-use crate::write_atomic;
+use crate::{remove_if_present, temporaries, write_atomic};
 use chacha20poly1305::{
     aead::{AeadCore, AeadInPlace, OsRng},
     KeyInit, XChaCha20Poly1305, XNonce,
@@ -57,6 +57,14 @@ impl Sealed {
             .map_err(|_| io::Error::other("value too large to encrypt"))?;
         file.extend(tag);
         write_atomic(&self.path, &file)
+    }
+
+    /// Deletes the file at `path` and what killed runs left of it.
+    pub fn discard(path: &Path) -> io::Result<()> {
+        for file in temporaries(path)? {
+            remove_if_present(&file)?;
+        }
+        remove_if_present(path)
     }
 
     /// The value stored for `context`, if the file is intact.
