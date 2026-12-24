@@ -103,6 +103,8 @@ cargo run --release -p reprove-halo2 --bin resume -- \
   --seed /tmp/job.seed --proof /tmp/job.proof 16 8 /tmp/job.ckpt
 ```
 
+`scripts/kill_and_resume.sh` kills a larger job again and again and compares the proofs.
+
 ## Layout
 
 | Path | Contents |
@@ -113,6 +115,7 @@ cargo run --release -p reprove-halo2 --bin resume -- \
 | `crates/reprove-halo2` | Library interface, resumable MSM engine, test and Merkle circuits, experiments |
 | `halo2` | PSE halo2 with snark-stream's streaming changes, plus the patch below |
 | `halo2-stream` | Streaming support from snark-stream |
+| `scripts` | Kill-and-resume check at a larger size |
 | `spec` | TLA+ model of checkpoint and resume |
 | `patches` | The change ReProve makes to the halo2 fork |
 

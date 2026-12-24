@@ -90,6 +90,9 @@ E1 ve E2 ayrıca Merkle devresinde k = 11'de denendi ve aynı sonucu verdi.
 Rastgele test, bilerek eklenen iki hatayı (quotient dosyasını konumuna bağlamamak, MAC'i denetlememek) ilk 20 senaryoda
 yakaladı.
 
+`scripts/kill_and_resume.sh` aynı denemeyi büyük boyutta yapar. k = 17'de her birkaç kayıtta bir öldürülen ve her seferinde
+başka thread sayısıyla sürdürülen iş, kesintisiz proof'la aynı dosyayı verdi (CI'da çalışmaz).
+
 `SIGKILL` süreç ölümünü dener, elektrik kesintisini değil. Ona karşı `fsync` kullanılıyor ama bu test edilmedi.
 
 ## Maliyet ve kazanç
