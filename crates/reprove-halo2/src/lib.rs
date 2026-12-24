@@ -265,11 +265,8 @@ impl<C: Workload> ProvingJob<C> {
         threads: usize,
         path: &Path,
         on_save: impl FnMut(Saved) + Send,
-    ) -> io::Result<Resumed> {
-        self.with_job(threads, |job| match job.prove_resumable(path, on_save) {
-            Err(prover::Error::Checkpoint(e)) => Err(e),
-            run => Ok(run.expect("valid job")),
-        })
+    ) -> Result<Resumed, prover::Error> {
+        self.with_job(threads, |job| job.prove_resumable(path, on_save))
     }
 
     /// See [`prover::Job::quotient_path`].

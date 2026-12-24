@@ -11,3 +11,4 @@ publish = false
 # patched halo2 uses (else trait impls won't line up across the boundary).
 halo2curves = { version = "0.7.0", default-features = false }
 rayon = "1"
+blake2b_simd = "1"

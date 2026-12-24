@@ -145,14 +145,38 @@ where
     Ok(out)
 }
 
+/// Digest of `block` consecutive records of a [`write_bases`] file.
+pub type Checksum = [u8; 32];
+
+fn checksum(records: &[u8]) -> Checksum {
+    let hash = blake2b_simd::Params::new().hash_length(32).hash(records);
+    hash.as_bytes().try_into().expect("32-byte hash")
+}
+
+/// Checksums of the file that [`write_bases`] makes of `bases`, one per `block` records. Taken
+/// from memory, so that they also cover the writing of the file.
+pub fn checksums<C: SerdeObject + Sync>(bases: &[C], block: usize) -> Vec<Checksum> {
+    bases
+        .par_chunks(block)
+        .map(|chunk| {
+            let records: Vec<u8> = chunk.iter().flat_map(|b| b.to_raw_bytes()).collect();
+            checksum(&records)
+        })
+        .collect()
+}
+
 /// Out-of-core variable-base MSM with the bases streamed from `bases_file` and
 /// the scalars resident. Reads exactly the first `scalars.len()` base records,
 /// sequentially, in `block`-sized chunks; resident set is `O(W * 2^c + block)`,
 /// independent of the SRS size on disk. Equal to [`msm_incore`].
+///
+/// With [`checksums`] of the same `block`, a file that is not the one written is an
+/// [`io::ErrorKind::InvalidData`] error. Without them it silently gives a wrong result.
 pub fn msm_ooc_bases<C>(
     bases_file: &Path,
     scalars: &[C::Scalar],
     block: usize,
+    checksums: Option<&[Checksum]>,
 ) -> io::Result<C::Curve>
 where
     C: CurveAffine + SerdeObject,
@@ -170,7 +194,7 @@ where
     let reprs: Vec<_> = scalars.iter().map(|s| s.to_repr()).collect();
 
     let mut bf = BufReader::new(File::open(bases_file)?);
-    let mut bbuf = vec![0u8; block * base_sz];
+    let mut bbuf = Vec::with_capacity(block * base_sz);
 
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(fill_threads())
@@ -180,16 +204,38 @@ where
     let mut done = 0;
     while done < n {
         let this = block.min(n - done);
-        bf.read_exact(&mut bbuf[..this * base_sz])?;
+        // A checksum covers the whole block, even if only its first records are needed.
+        let read = if checksums.is_some() { block } else { this };
+        bbuf.clear();
+        (&mut bf)
+            .take((read * base_sz) as u64)
+            .read_to_end(&mut bbuf)?;
+        let intact = || match checksums {
+            Some(sums) => sums.get(done / block) == Some(&checksum(&bbuf)),
+            None => true,
+        };
+        let damaged = || {
+            let what = format!("{}: damaged at point {done} or later", bases_file.display());
+            io::Error::new(io::ErrorKind::InvalidData, what)
+        };
+        if bbuf.len() < this * base_sz {
+            return Err(damaged());
+        }
 
         // Decode the block's bases in parallel (compute-bound), then scatter into
         // the buckets in parallel across windows: window `w` owns the disjoint
         // slice `buckets[w*nbuckets..]`, so no two threads touch the same bucket
         // and the per-bucket order stays the file order (still bit-identical).
-        let bases: Vec<C> = (0..this)
-            .into_par_iter()
-            .map(|k| C::from_raw_bytes_unchecked(&bbuf[k * base_sz..(k + 1) * base_sz]))
-            .collect();
+        let decode = || -> Vec<C> {
+            (0..this)
+                .into_par_iter()
+                .map(|k| C::from_raw_bytes_unchecked(&bbuf[k * base_sz..(k + 1) * base_sz]))
+                .collect()
+        };
+        let (intact, bases) = rayon::join(intact, decode);
+        if !intact {
+            return Err(damaged());
+        }
         let off = done;
         pool.install(|| {
             buckets
@@ -261,9 +307,38 @@ mod tests {
             let bp = dir.join(format!("hs_msm_b_{n}"));
             write_bases(&bp, &bases).unwrap();
             // block=7 forces the chunk loop to wrap.
-            let got = msm_ooc_bases::<G1Affine>(&bp, &scalars, 7).unwrap();
-            assert_eq!(got, msm_incore::<G1Affine>(&bases, &scalars), "mismatch at n={n}");
+            let sums = checksums(&bases, 7);
+            for sums in [None, Some(&sums[..])] {
+                let got = msm_ooc_bases::<G1Affine>(&bp, &scalars, 7, sums).unwrap();
+                assert_eq!(got, msm_incore::<G1Affine>(&bases, &scalars), "mismatch at n={n}");
+            }
             std::fs::remove_file(&bp).ok();
         }
+    }
+
+    /// Every flipped bit, missing end and swapped block is noticed, also with fewer scalars than
+    /// points.
+    #[test]
+    fn damaged_file_is_an_error() {
+        let (bases, scalars) = sample(20);
+        let path = std::env::temp_dir().join(format!("hs_msm_damaged_{}", std::process::id()));
+        write_bases(&path, &bases).unwrap();
+        let good = std::fs::read(&path).unwrap();
+        let sums = checksums(&bases, 7);
+        let run = |bytes: &[u8], n: usize| {
+            std::fs::write(&path, bytes).unwrap();
+            msm_ooc_bases::<G1Affine>(&path, &scalars[..n], 7, Some(&sums))
+        };
+        assert_eq!(run(&good, 16).unwrap(), msm_incore(&bases[..16], &scalars[..16]));
+        let record = good.len() / 20;
+        for at in (0..good.len()).step_by(37) {
+            let mut bad = good.clone();
+            bad[at] ^= 1;
+            assert_eq!(run(&bad, 20).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        }
+        assert!(run(&good[..good.len() - 1], 20).is_err());
+        let swapped = [&good[7 * record..14 * record], &good[..7 * record], &good[14 * record..]];
+        assert!(run(&swapped.concat(), 20).is_err());
+        std::fs::remove_file(&path).ok();
     }
 }

@@ -1,6 +1,6 @@
 use reprove_checkpoint::Rejection;
 use reprove_halo2::{
-    merkle::MIN_K, proof_hash, resume::Saved, Job, MerkleJob, ProvingJob, Workload,
+    merkle::MIN_K, proof_hash, prover::Error, resume::Saved, Job, MerkleJob, ProvingJob, Workload,
 };
 use std::{
     ffi::OsString,
@@ -126,6 +126,33 @@ fn resume_works_across_memory_and_streaming_modes_for_merkle() {
     let (streaming, _srs) = streamed(MerkleJob::new(MIN_K, SEED));
     resume_after_every_save(&in_memory, &streaming);
     resume_after_every_save(&streaming, &in_memory);
+}
+
+/// A damaged SRS file stops the job before a wrong commitment is made. The checkpoint stays good.
+#[test]
+fn damaged_srs_stops_the_job_and_spoils_nothing() {
+    let (job, srs) = streamed(Job::new(K, SEED));
+    let reference = job.prove(2);
+    // `g` is first needed for the random polynomial, `g_lagrange` for the first commitment.
+    for (name, some_saved) in [("g.srs", true), ("g_lagrange.srs", false)] {
+        let file = srs.path().join(name);
+        let good = fs::read(&file).unwrap();
+        let mut bad = good.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        fs::write(&file, bad).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("job.ckpt");
+        let mut saves = 0;
+        let error = job.prove_resumable(3, &path, |_| saves += 1).err();
+        assert!(matches!(error, Some(Error::Srs(_))), "{name}: {error:?}");
+        assert_eq!(saves > 0, some_saved, "{name}");
+
+        fs::write(&file, good).unwrap();
+        let run = job.prove_resumable(4, &path, |_| {}).unwrap();
+        assert!(run.proof == reference && !run.diverged);
+        assert_eq!(run.reused, saves);
+    }
 }
 
 /// Saved commitments are not recomputed in streaming mode: the SRS is not even read.

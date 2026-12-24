@@ -114,7 +114,7 @@ cargo run --release -p reprove-halo2 --bin resume -- \
 | `crates/reprove-seed` | Seed files and the `reprove-seed` command |
 | `crates/reprove-halo2` | Library interface, resumable MSM engine, test and Merkle circuits, experiments |
 | `halo2` | PSE halo2 with snark-stream's streaming changes, plus the patch below |
-| `halo2-stream` | Streaming support from snark-stream |
+| `halo2-stream` | Streaming support from snark-stream, with checksums added |
 | `scripts` | Kill-and-resume check at a larger size |
 | `spec` | TLA+ model of checkpoint and resume |
 | `patches` | The change ReProve makes to the halo2 fork |
