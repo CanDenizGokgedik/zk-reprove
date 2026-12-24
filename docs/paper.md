@@ -138,7 +138,8 @@ time: 11% at k = 14. Streaming the SRS lowers the peak by a further 7-8%.
 ## 8. Limitations
 
 - One prover, one commitment scheme and two circuits. No comparison with other resumable provers.
-- All times come from one laptop. Architecture independence was tested at k = 8 and 11 only.
+- All times come from one laptop. Architecture independence was tested at k = 8, 11 and 16 only, on
+  x86-64 and ARM64.
 - Power loss was not tested, only killed processes.
 - The security argument and the code have not been independently reviewed.
 
