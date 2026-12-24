@@ -110,3 +110,36 @@ fn job_that_computes_something_else_never_finishes() {
     let run = first.prove_resumable(&path, |_| {}).unwrap();
     assert!(run.proof == reference && run.computed == 0);
 }
+
+/// The same two provers side by side: whoever comes second to a commitment stops, so there is
+/// never more than one proof.
+#[test]
+fn of_two_contradicting_runs_only_one_finishes() {
+    let (params, pk) = setup();
+    let digest = params_digest(&params);
+    let [a, b] = FACTORS.map(Fr::from);
+    // Swapped factors have the same product and sum.
+    let instances = [public_inputs([a, b])];
+    assert_eq!(instances, [public_inputs([b, a])]);
+    let (secret, seed) = (witness([a, b]), Seed::new([5; 32]));
+    let circuits = [[a, b], [b, a]].map(|factors| [Factors(Some(factors))]);
+    let [first, second] = [&circuits[0], &circuits[1]]
+        .map(|circuits| Job::new(&params, &digest, &pk, circuits, &instances, &secret, &seed));
+
+    for _ in 0..10 {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("job.ckpt");
+        let start = std::sync::Barrier::new(2);
+        let run = |job: &Job<Factors>| {
+            start.wait();
+            job.prove_resumable(&path, |_| {})
+        };
+        let (a, b) = std::thread::scope(|scope| {
+            let other = scope.spawn(|| run(&second));
+            (run(&first), other.join().unwrap())
+        });
+        assert_eq!(a.is_ok() as u8 + b.is_ok() as u8, 1);
+        let error = a.err().or(b.err()).unwrap();
+        assert!(matches!(error, Error::Diverged { .. }), "{error}");
+    }
+}

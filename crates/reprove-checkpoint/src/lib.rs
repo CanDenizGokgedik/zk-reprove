@@ -68,6 +68,7 @@ pub struct Entry {
     pub commitment: Vec<u8>,
 }
 
+#[derive(Clone)]
 pub struct Checkpoint {
     path: PathBuf,
     job_id: [u8; 32],
@@ -75,17 +76,17 @@ pub struct Checkpoint {
     entries: Vec<Entry>,
 }
 
-/// See [`Checkpoint::prepare`].
-pub struct Prepared {
-    path: PathBuf,
-    temporary: PathBuf,
-    bytes: Vec<u8>,
+/// Why a checkpoint was not saved.
+#[derive(Debug)]
+pub enum SaveError {
+    Io(io::Error),
+    /// Another run of the job has saved a different polynomial for this entry.
+    Conflict(usize),
 }
 
-impl Prepared {
-    /// As [`Checkpoint::save`].
-    pub fn write(&self) -> io::Result<()> {
-        write_atomic(&self.path, &self.temporary, &self.bytes)
+impl From<io::Error> for SaveError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
     }
 }
 
@@ -132,7 +133,11 @@ impl Checkpoint {
             return Ok(true);
         };
         self.entries = entries;
-        self.save()?;
+        match self.save() {
+            // The other run's file stays, and this run meets it again at its next save.
+            Ok(()) | Err(SaveError::Conflict(_)) => {}
+            Err(SaveError::Io(e)) => return Err(e),
+        }
         fs::remove_file(&aside)?;
         Ok(false)
     }
@@ -162,16 +167,34 @@ impl Checkpoint {
     }
 
     /// Replaces the file atomically: a crash leaves the previous checkpoint or this one.
-    pub fn save(&self) -> io::Result<()> {
-        self.prepare().write()
+    ///
+    /// The file may meanwhile hold the progress of another run of this job. If that is further
+    /// ahead, it stays. If it contradicts this run, it stays too, and this is an error.
+    pub fn save(&self) -> Result<(), SaveError> {
+        // Released when dropped, also if the process dies. Not every file system has locks;
+        // without one, two saves at the same moment may miss each other.
+        let directory = File::open(parent(&self.path));
+        let _lock = directory.as_ref().map(File::lock);
+        if let Some(others) = self.on_disk()? {
+            let pairs = others.iter().zip(&self.entries);
+            if let Some(i) = pairs.into_iter().position(|(a, b)| a.tag != b.tag) {
+                return Err(SaveError::Conflict(i));
+            }
+            if others.len() > self.entries.len() {
+                return Ok(());
+            }
+        }
+        let temporary = temporary_prefix(&self.path, &self.job_id);
+        write_atomic(&self.path, &temporary, &self.encode())?;
+        Ok(())
     }
 
-    /// The checkpoint as it is now, to be written later or on another thread.
-    pub fn prepare(&self) -> Prepared {
-        Prepared {
-            path: self.path.clone(),
-            temporary: temporary_prefix(&self.path, &self.job_id),
-            bytes: self.encode(),
+    /// The entries in the file, if it is an intact checkpoint of this job.
+    fn on_disk(&self) -> io::Result<Option<Vec<Entry>>> {
+        match fs::read(&self.path) {
+            Ok(bytes) => Ok(self.decode(&bytes).ok()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
         }
     }
 
@@ -427,6 +450,50 @@ mod tests {
         let (checkpoint, rejection) = Checkpoint::open(&path, keys(1)).unwrap();
         assert_eq!((checkpoint.entries().len(), rejection), (3, None));
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1, "no leftovers");
+    }
+
+    fn with_entries(path: &Path, entries: impl IntoIterator<Item = u8>) -> Checkpoint {
+        Checkpoint {
+            path: path.to_owned(),
+            job_id: keys(1).job_id,
+            mac_key: Zeroizing::new(keys(1).mac),
+            entries: entries.into_iter().map(entry).collect(),
+        }
+    }
+
+    #[test]
+    fn save_keeps_what_another_run_has_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = saved(dir.path());
+        let good = fs::read(&path).unwrap();
+        with_entries(&path, 0..2).save().unwrap();
+        assert!(fs::read(&path).unwrap() == good, "further ahead");
+        let conflict = with_entries(&path, [0, 9, 2, 3]).save();
+        assert!(matches!(conflict, Err(SaveError::Conflict(1))));
+        assert!(fs::read(&path).unwrap() == good, "contradicts");
+        with_entries(&path, 0..4).save().unwrap();
+        assert!(fs::read(&path).unwrap() != good);
+    }
+
+    /// Of runs that contradict each other only one can save its last entry, even if they all
+    /// save at the same moment.
+    #[test]
+    fn contradicting_runs_do_not_miss_each_other() {
+        for _ in 0..50 {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("job.ckpt");
+            let start = std::sync::Barrier::new(4);
+            let run = |last: u8| {
+                let checkpoint = with_entries(&path, [0, 1, last]);
+                start.wait();
+                checkpoint.save().is_ok()
+            };
+            let finished = std::thread::scope(|scope| {
+                let runs = [10, 11, 12, 13].map(|last| scope.spawn(move || run(last)));
+                runs.map(|r| r.join().unwrap())
+            });
+            assert_eq!(finished.iter().filter(|ok| **ok).count(), 1);
+        }
     }
 
     #[test]

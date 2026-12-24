@@ -24,7 +24,7 @@ use halo2curves::{
     CurveAffine,
 };
 use rayon::prelude::*;
-use reprove_checkpoint::{Checkpoint, Entry, Prepared, Sealed, Unsealed};
+use reprove_checkpoint::{Checkpoint, Entry, SaveError, Sealed, Unsealed};
 use std::{
     io,
     panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
@@ -62,8 +62,8 @@ pub struct Stats {
     pub cache_error: Option<io::Error>,
 }
 
-/// Panic payload of the engine: this commitment's tag is not the one in the checkpoint. The MSM
-/// interface has no way to return an error.
+/// Panic payload of [`with_checkpoint`]: this commitment's tag is not the one in the checkpoint.
+/// The MSM interface has no way to return an error.
 #[derive(Clone, Copy, Debug)]
 pub struct Diverged {
     pub commitment: usize,
@@ -73,7 +73,7 @@ pub struct Diverged {
 const QUEUE: usize = 1;
 
 enum Save {
-    Commitments(usize, Prepared),
+    Commitments(usize, Checkpoint),
     QuotientPart {
         part: usize,
         file: Sealed,
@@ -93,7 +93,17 @@ fn write_saves(
     let (mut save_error, mut cache_error) = (None, None);
     for save in saves {
         let (result, saved, error) = match save {
-            Save::Commitments(n, file) => (file.write(), Saved::Commitments(n), &mut save_error),
+            Save::Commitments(n, checkpoint) => {
+                let result = match checkpoint.save() {
+                    Ok(()) => Ok(()),
+                    Err(SaveError::Io(e)) => Err(e),
+                    // The prover stops at its next save, or before it returns the proof.
+                    Err(SaveError::Conflict(commitment)) => {
+                        resume_unwind(Box::new(Diverged { commitment }))
+                    }
+                };
+                (result, Saved::Commitments(n), &mut save_error)
+            }
             Save::QuotientPart {
                 part,
                 file,
@@ -255,7 +265,7 @@ impl<M> ResumableMsm<M> {
                 tag,
                 commitment: result.to_affine().to_bytes().as_ref().to_vec(),
             });
-            state.checkpoint.prepare()
+            state.checkpoint.clone()
         };
         self.save(Save::Commitments(call + 1, checkpoint));
         result
@@ -429,7 +439,7 @@ mod tests {
                 tag: [n as u8; 32],
                 commitment: vec![n as u8],
             });
-            Save::Commitments(n, checkpoint.prepare())
+            Save::Commitments(n, checkpoint.clone())
         });
         let mut saved = Vec::new();
         let (save_error, cache_error) = write_saves(saves, |s| saved.push(s));

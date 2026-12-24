@@ -69,6 +69,8 @@ Bir etiketin tutmaması, aynı işin önceki çalışmasının farklı bir polin
 zaten proof'un parçası. `job_id`, MAC anahtarı ve etiket anahtarı iş anahtarı K'dan türetilir; bu yüzden seed, devre,
 girdi, witness ya da şema sürümü farklıysa checkpoint reddedilir.
 
+Aynı işi yürüten başka bir süreç daha ilerideyse onun checkpoint'i korunur.
+
 Reddedilen dosya silinmez, `<ad>.rejected.<benzersiz>` olarak kenara alınır ve iş baştan başlar. Checkpoint yazılamazsa proof
 yine tamamlanır, ilk hata `save_error` ile bildirilir. Sonraki kayıtlar yine denenir; her biri o ana kadarki bütün
 commitment'ları içerdiği için kısa süren bir disk hatası ilerleme kaybettirmez.

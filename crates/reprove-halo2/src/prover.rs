@@ -70,7 +70,7 @@ pub enum Error {
     Proof(ProofError),
     /// An existing checkpoint could not be read or moved aside.
     Checkpoint(io::Error),
-    /// An earlier run of this very job committed to something else at this commitment. Finishing
+    /// Another run of this very job, earlier or at the same time, committed to something else at this commitment. Finishing
     /// would hide two different polynomials behind the same masks, and publishing both proofs
     /// would leak the witness. The checkpoint is left alone, so that every later run stops too:
     /// start over with a new seed. The usual cause is a `witness` that does not determine
@@ -89,7 +89,7 @@ impl fmt::Display for Error {
             Self::Checkpoint(e) => write!(f, "the checkpoint cannot be used: {e}"),
             Self::Diverged { commitment } => write!(
                 f,
-                "an earlier run of this job computed another commitment {commitment}: \
+                "another run of this job computed a different commitment {commitment}: \
                  use a new seed"
             ),
             Self::Srs(e) => write!(f, "the SRS cannot be read: {e}"),
@@ -219,10 +219,22 @@ impl<'a, C: Circuit<Fr>> Job<'a, C> {
             quotient_key: source.subkey("quotient-cache"),
             tag_key: source.subkey("commitment-tag"),
         };
-        let (proof, stats) =
+        let result = catch_unwind(AssertUnwindSafe(|| {
             with_checkpoint(H2cEngine::new(), checkpoint, files, on_save, |engine| {
                 self.prove_with(source.sequential_rng(), engine)
-            });
+            })
+        }));
+        let (proof, stats) = match result {
+            Ok(done) => done,
+            Err(panic) => match panic.downcast::<Diverged>() {
+                Ok(d) => {
+                    return Err(Error::Diverged {
+                        commitment: d.commitment,
+                    })
+                }
+                Err(panic) => resume_unwind(panic),
+            },
+        };
         Ok(Resumed {
             proof: proof?,
             rejection,
@@ -304,16 +316,11 @@ impl<'a, C: Circuit<Fr>> Job<'a, C> {
         match result {
             Ok(Ok(())) => Ok(transcript.finalize()),
             Ok(Err(e)) => Err(Error::Proof(e)),
-            Err(panic) => Err(match panic.downcast::<Diverged>() {
-                Ok(d) => Error::Diverged {
-                    commitment: d.commitment,
-                },
-                // How the streaming code reports an unusable file.
-                Err(panic) => match panic.downcast::<io::Error>() {
-                    Ok(e) => Error::Srs(*e),
-                    Err(panic) => resume_unwind(panic),
-                },
-            }),
+            // How the streaming code reports an unusable file.
+            Err(panic) => match panic.downcast::<io::Error>() {
+                Ok(e) => Err(Error::Srs(*e)),
+                Err(panic) => resume_unwind(panic),
+            },
         }
     }
 }
