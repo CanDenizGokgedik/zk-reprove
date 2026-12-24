@@ -58,7 +58,9 @@ pub struct Config {
 pub trait Workload: Circuit<Fr> + Clone + Sync {
     fn new(k: u32) -> Self;
     fn instances(&self) -> Vec<Vec<Fr>>;
-    /// Everything secret the proof depends on, encoded injectively for a given circuit.
+    /// Everything secret the proof depends on, encoded injectively for a given circuit. It must
+    /// determine every value the circuit assigns: if two runs assign different values for the
+    /// same bytes, they use the same masks for different polynomials.
     fn witness_bytes(&self) -> Vec<u8>;
 }
 
@@ -303,6 +305,7 @@ impl<C: Workload> ProvingJob<C> {
             rejection,
             reused: stats.reused,
             computed: stats.computed,
+            diverged: stats.diverged,
             save_error: stats.save_error,
             quotient_reused: stats.quotient_reused,
             quotient_computed: stats.quotient_computed,
@@ -403,6 +406,10 @@ pub struct Resumed {
     pub reused: usize,
     /// Commitments computed in this run.
     pub computed: usize,
+    /// An earlier run of this very job committed to something else, so the same masks now hide
+    /// two different polynomials. Do not publish the proof: start over with a new seed. The usual
+    /// cause is a [`Workload::witness_bytes`] that does not determine the whole witness.
+    pub diverged: bool,
     /// First failure to write the checkpoint. The proof itself is unaffected.
     pub save_error: Option<io::Error>,
     /// Parts of the quotient read from their encrypted files, and computed in this run.

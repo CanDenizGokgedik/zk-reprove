@@ -42,6 +42,8 @@ pub enum Saved {
 pub struct Stats {
     pub reused: usize,
     pub computed: usize,
+    /// See [`crate::Resumed::diverged`].
+    pub diverged: bool,
     /// First failed save. Saving stops there; proving goes on.
     pub save_error: Option<io::Error>,
     /// Quotient parts read from disk, and computed in this run.
@@ -123,7 +125,8 @@ impl<M, F: FnMut(Saved)> ResumableMsm<M, F> {
             let mut state = self.state.lock().unwrap();
             state.history.update(&tag);
             if let Some(entry) = state.checkpoint.entries().get(call) {
-                if entry.tag == tag {
+                let same = entry.tag == tag;
+                if same {
                     let mut repr = <C as GroupEncoding>::Repr::default();
                     if repr.as_ref().len() == entry.commitment.len() {
                         repr.as_mut().copy_from_slice(&entry.commitment);
@@ -136,6 +139,7 @@ impl<M, F: FnMut(Saved)> ResumableMsm<M, F> {
                     }
                 }
                 // Not what this run commits to: nothing from here on can be trusted.
+                state.stats.diverged |= !same;
                 state.checkpoint.truncate(call);
             }
         }
@@ -291,12 +295,14 @@ mod tests {
             let base = [G1Affine::generator()];
             let points = scalars.map(|s| (&engine).msm(&[Fr::from(s)], &base));
             assert_eq!(points, scalars.map(|s| G1::generator() * Fr::from(s)));
-            engine.into_stats().reused
+            let stats = engine.into_stats();
+            (stats.reused, stats.diverged)
         };
-        assert_eq!(run([5, 6, 7]), 0);
-        assert_eq!(run([5, 6, 7]), 3);
-        assert_eq!(run([5, 9, 7]), 1, "everything after a mismatch is dropped");
-        assert_eq!(run([5, 9, 7]), 3);
+        assert_eq!(run([5, 6, 7]), (0, false));
+        assert_eq!(run([5, 6, 7]), (3, false));
+        // Everything after a mismatch is dropped, and the caller is told.
+        assert_eq!(run([5, 9, 7]), (1, true));
+        assert_eq!(run([5, 9, 7]), (3, false));
     }
 
     /// The cached value opens only after the same sequence of commitments.

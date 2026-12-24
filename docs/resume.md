@@ -48,6 +48,9 @@ aynı olduğu doğrulanır.
 Proof güvenle saklandıktan sonra `discard_checkpoint` işin bütün dosyalarını siler; öldürülen çalışmalardan kalan
 geçici dosyalar da buna dahildir. Aynı yoldaki başka bir işin dosyalarına dokunmaz.
 
+Bir etiketin tutmaması, aynı işin önceki çalışmasının farklı bir polinoma aynı maskelerle taahhüt verdiğini gösterir.
+`Resumed::diverged` bunu bildirir; o proof yayımlanmamalıdır ([security.md](security.md)).
+
 ## Checkpoint dosyasında ne var
 
 `magic | sürüm | job_id | sayı | (etiket, commitment)* | MAC`. Seed, witness, maske ya da polinom yok. Commitment'lar
