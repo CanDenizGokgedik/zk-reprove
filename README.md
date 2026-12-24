@@ -61,12 +61,34 @@ jobs may gain nothing. Expect a few points of noise in these numbers. See
 - [x] Resume on the other architecture, from every save, in both directions (checked in CI)
 - [x] Seed files: creation, access checks, passphrase-protected copies ([docs/seed.md](docs/seed.md))
 - [x] TLA+ model of the checkpoint state machine ([docs/model.md](docs/model.md))
+- [x] Library interface for circuits of your own
 - [x] Written security argument, not yet reviewed ([docs/security.md](docs/security.md))
 - [x] Time and memory measurements up to k = 20 ([docs/memory.md](docs/memory.md))
 - [x] Less memory: the proving key's extended cosets are computed on demand (peak for a Merkle batch
   at k = 20: 4.6 GB before, 1.6 GB now)
 
-## Usage
+## Using it with your own circuit
+
+`reprove_halo2::prover::Job` proves any halo2 circuit over BN254 (KZG, SHPLONK):
+
+```rust
+let seed = reprove_seed::load("job.seed".as_ref())?;
+let digest = params_digest(&params); // while the SRS is in memory
+let job = Job::new(&params, &digest, &pk, &circuits, &instances, &secret_inputs, &seed);
+
+// Killed at any point, the same call continues where it stopped.
+let run = job.prove_resumable("job.ckpt".as_ref(), |_| {})?;
+assert!(!run.diverged && job.verify(&run.proof));
+reprove_checkpoint::write_file("job.proof".as_ref(), &run.proof)?;
+job.discard_checkpoint("job.ckpt".as_ref())?;
+```
+
+`secret_inputs` must determine every value the circuit assigns; otherwise the same masks can end
+up on different polynomials ([docs/security.md](docs/security.md)). Use a new seed for each job.
+[`own_circuit.rs`](crates/reprove-halo2/examples/own_circuit.rs) is a complete program. Proving
+keys come from the halo2 fork in this repository. The interface may still change.
+
+## Experiments
 
 ```bash
 cargo test --release
@@ -86,7 +108,7 @@ cargo run --release -p reprove-halo2 --bin resume -- \
 | `crates/reprove-rand` | Job key and position-indexed randomness |
 | `crates/reprove-checkpoint` | Checkpoint format, encrypted cache and atomic writes |
 | `crates/reprove-seed` | Seed files and the `reprove-seed` command |
-| `crates/reprove-halo2` | Resumable MSM engine, test and Merkle circuits, experiments |
+| `crates/reprove-halo2` | Library interface, resumable MSM engine, test and Merkle circuits, experiments |
 | `halo2` | PSE halo2 with snark-stream's streaming changes, plus the patch below |
 | `halo2-stream` | Streaming support from snark-stream |
 | `spec` | TLA+ model of checkpoint and resume |

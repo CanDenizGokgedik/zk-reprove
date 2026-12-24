@@ -15,7 +15,7 @@ use zeroize::Zeroizing;
 /// Version of the derivation *and* of the label assignment. It is bound into the job
 /// key, so changing where a value is used can never reuse an old value elsewhere.
 /// Bump it whenever a label's meaning changes.
-pub const SCHEME_VERSION: u32 = 2;
+pub const SCHEME_VERSION: u32 = 3;
 
 const PERSONAL: &[u8; 16] = b"ReProve-job-key\0";
 const SUBKEY_PERSONAL: &[u8; 16] = b"ReProve-subkey\0\0";
@@ -318,8 +318,8 @@ mod tests {
         assert_eq!(
             [hex(0), hex(12345)],
             [
-                "baea759687f1f7095f31698786c0b7d5e67b28d4dcecefcdbbf46e4270ab691f",
-                "782fd070585f8e6409bef5007dde2dcdea16d84b48bc2252cd0c5af74d762f2b",
+                "7ddf2965914d4136b97585f0dd4f1830fd4eb51a0c9302fc12f804eca1327822",
+                "7035f980e6d7dc2c63552e2d56ccee8d2c8464dd1d8379511e5ac813d3b1db01",
             ]
         );
     }

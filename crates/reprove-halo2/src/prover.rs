@@ -1,0 +1,331 @@
+//! Resumable proving for any halo2 circuit over BN254 (KZG, SHPLONK).
+//!
+//! ```no_run
+//! # use halo2_proofs::{plonk::*, poly::kzg::commitment::ParamsKZG};
+//! # use halo2curves::bn256::{Bn256, Fr, G1Affine};
+//! # fn example<C: Circuit<Fr>>(params: ParamsKZG<Bn256>, pk: ProvingKey<G1Affine>, circuit: C,
+//! #     public: Vec<Vec<Fr>>, secret_input: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+//! use reprove_halo2::prover::{params_digest, Job};
+//!
+//! let seed = reprove_seed::load("job.seed".as_ref())?;
+//! let digest = params_digest(&params);
+//! let (circuits, instances) = ([circuit], [public]);
+//! let job = Job::new(&params, &digest, &pk, &circuits, &instances, secret_input, &seed);
+//! // Killed at any point, the same call continues where it stopped.
+//! let run = job.prove_resumable("job.ckpt".as_ref(), |_| {})?;
+//! assert!(!run.diverged && job.verify(&run.proof));
+//! reprove_checkpoint::write_file("job.proof".as_ref(), &run.proof)?;
+//! job.discard_checkpoint("job.ckpt".as_ref())?;
+//! # Ok(())
+//! # }
+//! ```
+
+use crate::resume::{part_path, ResumableMsm, Saved};
+use blake2b_simd::{Params as Blake2b, State};
+use halo2_middleware::zal::{
+    impls::{H2cEngine, PlonkEngineConfig},
+    traits::MsmAccel,
+};
+use halo2_proofs::{
+    plonk::{
+        create_proof_with_engine, verify_proof_multi, Circuit, Error as ProofError, ProvingKey,
+    },
+    poly::{
+        commitment::Params,
+        kzg::{
+            commitment::{KZGCommitmentScheme, ParamsKZG},
+            multiopen::{ProverSHPLONK, VerifierSHPLONK},
+            strategy::SingleStrategy,
+        },
+    },
+    transcript::{
+        Blake2bRead, Blake2bWrite, Challenge255, TranscriptReadBuffer, TranscriptWriterBuffer,
+    },
+};
+use halo2curves::{
+    bn256::{Bn256, Fr, G1Affine},
+    ff::PrimeField,
+};
+use rand_core::RngCore;
+use reprove_checkpoint::{Checkpoint, Keys, Rejection, Sealed};
+use reprove_rand::{RandomnessSource, Seed};
+use std::{
+    fmt, io,
+    path::{Path, PathBuf},
+};
+
+/// Why there is no proof.
+#[derive(Debug)]
+pub enum Error {
+    /// The prover refused the job, for example because the public inputs do not fit the circuit.
+    Proof(ProofError),
+    /// An existing checkpoint could not be read or moved aside.
+    Checkpoint(io::Error),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Proof(e) => write!(f, "proving failed: {e}"),
+            Self::Checkpoint(e) => write!(f, "the checkpoint cannot be used: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// Result of [`Job::prove_resumable`].
+pub struct Resumed {
+    pub proof: Vec<u8>,
+    /// Why an existing checkpoint was not used, if there was one.
+    pub rejection: Option<Rejection>,
+    /// Commitments taken from the checkpoint.
+    pub reused: usize,
+    /// Commitments computed in this run.
+    pub computed: usize,
+    /// An earlier run of this very job committed to something else, so the same masks now hide
+    /// two different polynomials. Do not publish the proof: start over with a new seed. The usual
+    /// cause is a `witness` that does not determine everything the circuit assigns.
+    pub diverged: bool,
+    /// First failure to write the checkpoint. The proof itself is unaffected.
+    pub save_error: Option<io::Error>,
+    /// Parts of the quotient read from their encrypted files, and computed in this run.
+    pub quotient_reused: usize,
+    pub quotient_computed: usize,
+    /// First failure to write such a file. The proof itself is unaffected.
+    pub cache_error: Option<io::Error>,
+}
+
+/// One proof to make. The same inputs always give the same proof.
+///
+/// Proving runs on the current rayon pool.
+pub struct Job<'a, C> {
+    params: &'a ParamsKZG<Bn256>,
+    pk: &'a ProvingKey<G1Affine>,
+    circuits: &'a [C],
+    instances: &'a [Vec<Vec<Fr>>],
+    source: RandomnessSource,
+}
+
+impl<'a, C: Circuit<Fr>> Job<'a, C> {
+    /// `instances[c][i]` is instance column `i` of `circuits[c]`. `params_digest` comes from
+    /// [`params_digest`], taken once per SRS.
+    ///
+    /// `witness` stands for all secret inputs of all circuits, in an unambiguous encoding. It
+    /// must determine every value the circuits assign, except what follows from the public inputs
+    /// and the challenges: two runs that assign different values for the same `witness` would use
+    /// the same masks for different polynomials. See `docs/security.md`.
+    pub fn new(
+        params: &'a ParamsKZG<Bn256>,
+        params_digest: &[u8; 32],
+        pk: &'a ProvingKey<G1Affine>,
+        circuits: &'a [C],
+        instances: &'a [Vec<Vec<Fr>>],
+        witness: &[u8],
+        seed: &Seed,
+    ) -> Self {
+        let source = RandomnessSource::derive(
+            seed,
+            params_digest,
+            &digest(pk.get_vk().transcript_repr().to_repr().as_ref()),
+            &encode_instances(instances),
+            &digest(witness),
+        );
+        Self {
+            params,
+            pk,
+            circuits,
+            instances,
+            source,
+        }
+    }
+
+    /// Proves without a checkpoint.
+    pub fn prove(&self) -> Result<Vec<u8>, Error> {
+        self.prove_with(self.source.sequential_rng(), H2cEngine::new())
+    }
+
+    /// Proves while keeping a checkpoint at `path`, continuing from it if it is usable.
+    /// `on_save` runs each time more progress is on disk.
+    pub fn prove_resumable(
+        &self,
+        path: &Path,
+        on_save: impl FnMut(Saved) + Send,
+    ) -> Result<Resumed, Error> {
+        let source = &self.source;
+        let keys = Keys {
+            job_id: source.subkey("job-id"),
+            mac: source.subkey("checkpoint-mac"),
+        };
+        let (checkpoint, rejection) = Checkpoint::open(path, keys).map_err(Error::Checkpoint)?;
+        let engine = ResumableMsm::new(
+            H2cEngine::new(),
+            checkpoint,
+            self.quotient_prefix(path),
+            source.subkey("quotient-cache"),
+            source.subkey("commitment-tag"),
+            on_save,
+        );
+        let proof = self.prove_with(source.sequential_rng(), &engine)?;
+        let stats = engine.into_stats();
+        Ok(Resumed {
+            proof,
+            rejection,
+            reused: stats.reused,
+            computed: stats.computed,
+            diverged: stats.diverged,
+            save_error: stats.save_error,
+            quotient_reused: stats.quotient_reused,
+            quotient_computed: stats.quotient_computed,
+            cache_error: stats.cache_error,
+        })
+    }
+
+    /// Checks a proof with the fork's verifier, which ReProve does not modify.
+    pub fn verify(&self, proof: &[u8]) -> bool {
+        verify(self.params, self.pk, self.instances, proof)
+    }
+
+    /// Where [`Self::prove_resumable`] keeps a part of the quotient for this job.
+    pub fn quotient_path(&self, path: &Path, part: usize) -> PathBuf {
+        part_path(&self.quotient_prefix(path), part)
+    }
+
+    /// Number of parts the quotient is computed in.
+    pub fn quotient_parts(&self) -> usize {
+        self.pk.get_vk().get_domain().get_quotient_poly_degree()
+    }
+
+    /// Deletes this job's files, including what its killed runs left behind. Call it once the
+    /// proof is stored safely. A run of the same job still in progress can no longer be resumed.
+    pub fn discard_checkpoint(&self, path: &Path) -> io::Result<()> {
+        Checkpoint::discard(path, &self.source.subkey("job-id"))?;
+        (0..self.quotient_parts())
+            .try_for_each(|part| Sealed::discard(&self.quotient_path(path, part)))
+    }
+
+    /// Named after the job, so that jobs sharing a checkpoint path do not evict each other.
+    fn quotient_prefix(&self, path: &Path) -> PathBuf {
+        let id: String = self.source.subkey("job-id")[..8]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let mut name = path.as_os_str().to_owned();
+        name.push(format!(".{id}.quotient."));
+        name.into()
+    }
+
+    pub(crate) fn prove_with(
+        &self,
+        rng: impl RngCore,
+        msm: impl MsmAccel<G1Affine>,
+    ) -> Result<Vec<u8>, Error> {
+        let engine = PlonkEngineConfig::new()
+            .set_curve::<G1Affine>()
+            .set_msm(msm)
+            .build();
+        let mut transcript = Blake2bWrite::<_, G1Affine, Challenge255<_>>::init(vec![]);
+        create_proof_with_engine::<
+            KZGCommitmentScheme<Bn256>,
+            ProverSHPLONK<'_, Bn256>,
+            _,
+            _,
+            _,
+            _,
+            _,
+        >(
+            engine,
+            self.params,
+            self.pk,
+            self.circuits,
+            self.instances,
+            rng,
+            &mut transcript,
+        )
+        .map_err(Error::Proof)?;
+        Ok(transcript.finalize())
+    }
+}
+
+pub(crate) fn verify(
+    params: &ParamsKZG<Bn256>,
+    pk: &ProvingKey<G1Affine>,
+    instances: &[Vec<Vec<Fr>>],
+    proof: &[u8],
+) -> bool {
+    let mut transcript = Blake2bRead::<_, G1Affine, Challenge255<_>>::init(proof);
+    verify_proof_multi::<KZGCommitmentScheme<Bn256>, VerifierSHPLONK<Bn256>, _, _, SingleStrategy<_>>(
+        &params.verifier_params(),
+        pk.get_vk(),
+        instances,
+        &mut transcript,
+    )
+}
+
+/// Digest of the whole SRS. Take it while the SRS is in memory, before
+/// `ParamsKZG::enable_streaming`; the job key must not depend on where the SRS is kept.
+pub fn params_digest(params: &ParamsKZG<Bn256>) -> [u8; 32] {
+    struct Hasher(State);
+    impl io::Write for Hasher {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.0.update(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut hasher = Hasher(Blake2b::new().hash_length(32).to_state());
+    params.write(&mut hasher).expect("hashing does not fail");
+    hasher
+        .0
+        .finalize()
+        .as_bytes()
+        .try_into()
+        .expect("32-byte digest")
+}
+
+/// All public inputs. Every list is preceded by its length, so that values cannot move from one
+/// column or circuit to another without changing the encoding.
+fn encode_instances(instances: &[Vec<Vec<Fr>>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let length = |out: &mut Vec<u8>, n: usize| out.extend((n as u64).to_le_bytes());
+    length(&mut out, instances.len());
+    for circuit in instances {
+        length(&mut out, circuit.len());
+        for column in circuit {
+            length(&mut out, column.len());
+            for value in column {
+                out.extend(value.to_repr().as_ref());
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn digest(data: &[u8]) -> [u8; 32] {
+    let hash = Blake2b::new().hash_length(32).hash(data);
+    hash.as_bytes().try_into().expect("32-byte digest")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn public_inputs_are_encoded_unambiguously() {
+        let v = |n: u64| Fr::from(n);
+        let all = [
+            vec![vec![vec![v(1), v(2)]]],
+            vec![vec![vec![v(1)], vec![v(2)]]],
+            vec![vec![vec![v(1)]], vec![vec![v(2)]]],
+            vec![vec![vec![v(1), v(2)], vec![]]],
+            vec![vec![vec![], vec![v(1), v(2)]]],
+            vec![vec![vec![v(1), v(3)]]],
+            vec![vec![vec![v(1), v(2), v(0)]]],
+        ];
+        let distinct: std::collections::HashSet<_> =
+            all.iter().map(|x| encode_instances(x)).collect();
+        assert_eq!(distinct.len(), all.len());
+    }
+}

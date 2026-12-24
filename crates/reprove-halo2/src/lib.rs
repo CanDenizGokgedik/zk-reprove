@@ -1,42 +1,26 @@
-//! Experiment harness: circuits proved from a fixed job key under a chosen thread count.
+//! Resumable halo2 proving: see [`prover`] to use it with a circuit of your own.
+//!
+//! The rest is the experiment harness: test circuits, a fixed SRS and a chosen thread count.
 
 pub mod merkle;
 pub mod poseidon;
+pub mod prover;
 pub mod resume;
 
-use blake2b_simd::Params as Blake2b;
-use halo2_middleware::zal::{
-    impls::{H2cEngine, PlonkEngineConfig},
-    traits::MsmAccel,
-};
+use halo2_middleware::zal::impls::H2cEngine;
 use halo2_proofs::{
     circuit::{Layouter, SimpleFloorPlanner, Value},
     plonk::{
-        create_proof_with_engine, keygen_pk, keygen_vk, verify_proof_multi, Advice, Challenge,
-        Circuit, Column, ConstraintSystem, ErrorFront, FirstPhase, Instance, ProvingKey,
-        SecondPhase, Selector, TableColumn,
+        keygen_pk, keygen_vk, Advice, Challenge, Circuit, Column, ConstraintSystem, ErrorFront,
+        FirstPhase, Instance, ProvingKey, SecondPhase, Selector, TableColumn,
     },
-    poly::{
-        commitment::Params,
-        kzg::{
-            commitment::{KZGCommitmentScheme, ParamsKZG},
-            multiopen::{ProverSHPLONK, VerifierSHPLONK},
-            strategy::SingleStrategy,
-        },
-        Rotation,
-    },
-    transcript::{
-        Blake2bRead, Blake2bWrite, Challenge255, TranscriptReadBuffer, TranscriptWriterBuffer,
-    },
+    poly::{kzg::commitment::ParamsKZG, Rotation},
 };
-use halo2curves::{
-    bn256::{Bn256, Fr, G1Affine},
-    ff::PrimeField,
-};
+use halo2curves::bn256::{Bn256, Fr, G1Affine};
+use prover::Resumed;
 use rand_core::RngCore;
-use reprove_checkpoint::{Checkpoint, Keys, Rejection, Sealed};
 use reprove_rand::{RandomnessSource, Seed};
-use resume::{part_path, ResumableMsm, Saved};
+use resume::Saved;
 use std::{
     io,
     path::{Path, PathBuf},
@@ -212,10 +196,7 @@ impl<C: Workload> ProvingJob<C> {
     pub fn with_circuits(k: u32, seed: [u8; 32], count: usize) -> Self {
         let srs_rng = RandomnessSource::from_key([0x5a; 32]).sequential_rng();
         let params = ParamsKZG::<Bn256>::setup(k, srs_rng);
-        let mut pp = Vec::new();
-        params.write(&mut pp).expect("write to Vec");
-        let params_digest = digest(&pp);
-        drop(pp);
+        let params_digest = prover::params_digest(&params);
         let circuit = C::new(k);
         let vk = keygen_vk(&params, &circuit).expect("keygen_vk");
         let pk = keygen_pk(&params, vk, &circuit).expect("keygen_pk");
@@ -243,79 +224,57 @@ impl<C: Workload> ProvingJob<C> {
             .enable_streaming(dir.join("g.srs"), dir.join("g_lagrange.srs"), block)
     }
 
-    fn source(&self) -> RandomnessSource {
-        let x: Vec<u8> = self
-            .instances
-            .iter()
-            .flat_map(|circuit| &circuit[0])
-            .flat_map(|v| v.to_repr().as_ref().to_vec())
-            .collect();
+    fn with_job<R: Send>(&self, threads: usize, run: impl FnOnce(prover::Job<C>) -> R + Send) -> R {
         let witness: Vec<u8> = self
             .circuits
             .iter()
             .flat_map(|c| c.witness_bytes())
             .collect();
-        RandomnessSource::derive(
-            &self.seed,
-            &self.params_digest,
-            &digest(self.pk.get_vk().transcript_repr().to_repr().as_ref()),
-            &x,
-            &digest(&witness),
-        )
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .expect("thread pool")
+            .install(|| {
+                run(prover::Job::new(
+                    &self.params,
+                    &self.params_digest,
+                    &self.pk,
+                    &self.circuits,
+                    &self.instances,
+                    &witness,
+                    &self.seed,
+                ))
+            })
     }
 
     /// Proves on a dedicated pool of `threads` threads.
     pub fn prove(&self, threads: usize) -> Vec<u8> {
-        self.prove_with_rng(threads, self.source().sequential_rng())
+        self.with_job(threads, |job| job.prove().expect("valid job"))
     }
 
     /// As [`Self::prove`], with the caller's RNG in place of the job key.
     pub fn prove_with_rng(&self, threads: usize, rng: impl RngCore + Send) -> Vec<u8> {
-        self.prove_with_engine(threads, rng, H2cEngine::new())
+        self.with_job(threads, |job| {
+            job.prove_with(rng, H2cEngine::new()).expect("valid job")
+        })
     }
 
-    /// Proves while keeping a checkpoint at `path`, continuing from it if it is usable.
-    /// `on_save` runs each time more progress is on disk.
+    /// As [`prover::Job::prove_resumable`], on a dedicated pool of `threads` threads.
     pub fn prove_resumable(
         &self,
         threads: usize,
         path: &Path,
         on_save: impl FnMut(Saved) + Send,
     ) -> io::Result<Resumed> {
-        let source = self.source();
-        let (checkpoint, rejection) = Checkpoint::open(
-            path,
-            Keys {
-                job_id: source.subkey("job-id"),
-                mac: source.subkey("checkpoint-mac"),
-            },
-        )?;
-        let engine = ResumableMsm::new(
-            H2cEngine::new(),
-            checkpoint,
-            quotient_prefix(path, &source),
-            source.subkey("quotient-cache"),
-            source.subkey("commitment-tag"),
-            on_save,
-        );
-        let proof = self.prove_with_engine(threads, source.sequential_rng(), &engine);
-        let stats = engine.into_stats();
-        Ok(Resumed {
-            proof,
-            rejection,
-            reused: stats.reused,
-            computed: stats.computed,
-            diverged: stats.diverged,
-            save_error: stats.save_error,
-            quotient_reused: stats.quotient_reused,
-            quotient_computed: stats.quotient_computed,
-            cache_error: stats.cache_error,
+        self.with_job(threads, |job| match job.prove_resumable(path, on_save) {
+            Err(prover::Error::Checkpoint(e)) => Err(e),
+            run => Ok(run.expect("valid job")),
         })
     }
 
-    /// Where [`Self::prove_resumable`] keeps a part of the quotient for this job.
+    /// See [`prover::Job::quotient_path`].
     pub fn quotient_path(&self, path: &Path, part: usize) -> PathBuf {
-        part_path(&quotient_prefix(path, &self.source()), part)
+        self.with_job(1, |job| job.quotient_path(path, part))
     }
 
     /// Number of parts the quotient is computed in.
@@ -323,119 +282,26 @@ impl<C: Workload> ProvingJob<C> {
         self.pk.get_vk().get_domain().get_quotient_poly_degree()
     }
 
-    /// Deletes this job's files, including what its killed runs left behind. Call it once the
-    /// proof is stored safely. A run of the same job still in progress can no longer be resumed.
+    /// See [`prover::Job::discard_checkpoint`].
     pub fn discard_checkpoint(&self, path: &Path) -> io::Result<()> {
-        let source = self.source();
-        Checkpoint::discard(path, &source.subkey("job-id"))?;
-        let prefix = quotient_prefix(path, &source);
-        (0..self.quotient_parts()).try_for_each(|part| Sealed::discard(&part_path(&prefix, part)))
-    }
-
-    fn prove_with_engine(
-        &self,
-        threads: usize,
-        rng: impl RngCore + Send,
-        msm: impl MsmAccel<G1Affine> + Send,
-    ) -> Vec<u8> {
-        let engine = PlonkEngineConfig::new()
-            .set_curve::<G1Affine>()
-            .set_msm(msm)
-            .build();
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .build()
-            .expect("thread pool")
-            .install(|| {
-                let mut transcript = Blake2bWrite::<_, G1Affine, Challenge255<_>>::init(vec![]);
-                create_proof_with_engine::<
-                    KZGCommitmentScheme<Bn256>,
-                    ProverSHPLONK<'_, Bn256>,
-                    _,
-                    _,
-                    _,
-                    _,
-                    _,
-                >(
-                    engine,
-                    &self.params,
-                    &self.pk,
-                    &self.circuits,
-                    &self.instances,
-                    rng,
-                    &mut transcript,
-                )
-                .expect("create_proof");
-                transcript.finalize()
-            })
+        self.with_job(1, |job| job.discard_checkpoint(path))
     }
 
     /// Checks a proof with the fork's verifier, which ReProve does not modify.
     pub fn verify(&self, proof: &[u8]) -> bool {
-        self.verify_with(proof, &self.instances)
+        prover::verify(&self.params, &self.pk, &self.instances, proof)
     }
 
     /// As [`Self::verify`], against a different public input.
     pub fn verify_for_input(&self, proof: &[u8], x: u64) -> bool {
-        self.verify_with(proof, &[vec![vec![Fr::from(x)]]])
+        prover::verify(&self.params, &self.pk, &[vec![vec![Fr::from(x)]]], proof)
     }
-
-    fn verify_with(&self, proof: &[u8], instances: &[Vec<Vec<Fr>>]) -> bool {
-        let mut transcript = Blake2bRead::<_, G1Affine, Challenge255<_>>::init(proof);
-        verify_proof_multi::<
-            KZGCommitmentScheme<Bn256>,
-            VerifierSHPLONK<Bn256>,
-            _,
-            _,
-            SingleStrategy<_>,
-        >(
-            &self.params.verifier_params(),
-            self.pk.get_vk(),
-            instances,
-            &mut transcript,
-        )
-    }
-}
-
-/// Result of [`ProvingJob::prove_resumable`].
-pub struct Resumed {
-    pub proof: Vec<u8>,
-    /// Why an existing checkpoint was not used, if there was one.
-    pub rejection: Option<Rejection>,
-    /// Commitments taken from the checkpoint.
-    pub reused: usize,
-    /// Commitments computed in this run.
-    pub computed: usize,
-    /// An earlier run of this very job committed to something else, so the same masks now hide
-    /// two different polynomials. Do not publish the proof: start over with a new seed. The usual
-    /// cause is a [`Workload::witness_bytes`] that does not determine the whole witness.
-    pub diverged: bool,
-    /// First failure to write the checkpoint. The proof itself is unaffected.
-    pub save_error: Option<io::Error>,
-    /// Parts of the quotient read from their encrypted files, and computed in this run.
-    pub quotient_reused: usize,
-    pub quotient_computed: usize,
-    /// First failure to write such a file. The proof itself is unaffected.
-    pub cache_error: Option<io::Error>,
-}
-
-/// Named after the job, so that jobs sharing a checkpoint path do not evict each other.
-fn quotient_prefix(path: &Path, source: &RandomnessSource) -> PathBuf {
-    let id: String = source.subkey("job-id")[..8]
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    let mut name = path.as_os_str().to_owned();
-    name.push(format!(".{id}.quotient."));
-    name.into()
-}
-
-fn digest(data: &[u8]) -> [u8; 32] {
-    let hash = Blake2b::new().hash_length(32).hash(data);
-    hash.as_bytes().try_into().expect("32-byte digest")
 }
 
 /// Hex digest identifying a proof.
 pub fn proof_hash(proof: &[u8]) -> String {
-    digest(proof).iter().map(|b| format!("{b:02x}")).collect()
+    prover::digest(proof)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
