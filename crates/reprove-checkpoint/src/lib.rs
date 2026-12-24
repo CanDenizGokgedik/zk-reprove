@@ -125,10 +125,9 @@ impl Checkpoint {
     /// Deletes the job's checkpoint at `path` and what its killed runs left behind. Another
     /// job's files stay.
     pub fn discard(path: &Path, job_id: &[u8; 32]) -> io::Result<()> {
-        for file in temporaries(path)?.into_iter().chain([path.to_owned()]) {
-            if belongs_to(&file, job_id)? {
-                remove_if_present(&file)?;
-            }
+        remove_temporaries(&temporary_prefix(path, job_id))?;
+        if belongs_to(path, job_id)? {
+            remove_if_present(path)?;
         }
         Ok(())
     }
@@ -149,7 +148,8 @@ impl Checkpoint {
 
     /// Replaces the file atomically: a crash leaves the previous checkpoint or this one.
     pub fn save(&self) -> io::Result<()> {
-        write_atomic(&self.path, &self.encode())
+        let temporary = temporary_prefix(&self.path, &self.job_id);
+        write_atomic(&self.path, &temporary, &self.encode())
     }
 
     fn mac(&self, data: &[u8]) -> blake2b_simd::Hash {
@@ -242,30 +242,34 @@ fn unique() -> String {
     format!("{}.{nanos}.{call}", process::id())
 }
 
-/// Temporary files of [`write_atomic`] for `path`. A killed process leaves its own behind.
-fn temporaries(path: &Path) -> io::Result<Vec<PathBuf>> {
-    let Some(name) = path.file_name() else {
-        return Ok(Vec::new());
+/// Start of the names of a job's temporary checkpoint files. It holds the job, because a file
+/// left by a killed process may be empty and then cannot tell whose it is.
+fn temporary_prefix(path: &Path, job_id: &[u8; 32]) -> PathBuf {
+    let id: String = job_id[..8].iter().map(|b| format!("{b:02x}")).collect();
+    with_suffix(path, &format!(".{id}.tmp."))
+}
+
+/// Deletes the files whose names start with `prefix`.
+fn remove_temporaries(prefix: &Path) -> io::Result<()> {
+    let Some(name_prefix) = prefix.file_name() else {
+        return Ok(());
     };
-    let mut prefix = name.to_owned();
-    prefix.push(".tmp.");
-    let entries = match fs::read_dir(parent(path)) {
+    let entries = match fs::read_dir(parent(prefix)) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
-    let mut found = Vec::new();
     for entry in entries {
         let entry = entry?;
         let name = entry.file_name();
         if name
             .as_encoded_bytes()
-            .starts_with(prefix.as_encoded_bytes())
+            .starts_with(name_prefix.as_encoded_bytes())
         {
-            found.push(entry.path());
+            remove_if_present(&entry.path())?;
         }
     }
-    Ok(found)
+    Ok(())
 }
 
 fn parent(path: &Path) -> &Path {
@@ -274,9 +278,9 @@ fn parent(path: &Path) -> &Path {
         .unwrap_or(Path::new("."))
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+fn write_atomic(path: &Path, temporary_prefix: &Path, bytes: &[u8]) -> io::Result<()> {
     // Unique, so that two runs of the same job never write to one temporary file.
-    let tmp = with_suffix(path, &format!(".tmp.{}", unique()));
+    let tmp = with_suffix(temporary_prefix, &unique());
     let written = File::create_new(&tmp)
         .and_then(|mut file| {
             file.write_all(bytes)?;
@@ -401,10 +405,11 @@ mod tests {
     fn discard_deletes_only_the_jobs_own_files() {
         let dir = tempfile::tempdir().unwrap();
         let path = saved(dir.path());
-        let leftover = with_suffix(&path, ".tmp.1.2.3");
-        let unrelated = dir.path().join("job.ckpt2.tmp.1");
-        fs::copy(&path, &leftover).unwrap();
-        fs::copy(&path, &unrelated).unwrap();
+        // Left by a process killed before it wrote anything.
+        let leftover = with_suffix(&temporary_prefix(&path, &keys(1).job_id), "1.2.3");
+        let unrelated = with_suffix(&temporary_prefix(&path, &keys(3).job_id), "1.2.3");
+        fs::write(&leftover, []).unwrap();
+        fs::write(&unrelated, []).unwrap();
         Checkpoint::discard(&path, &keys(2).job_id).unwrap();
         assert!(path.exists() && leftover.exists());
         Checkpoint::discard(&path, &keys(1).job_id).unwrap();

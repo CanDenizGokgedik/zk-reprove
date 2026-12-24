@@ -5,7 +5,7 @@
 //! ```
 //! The associated data is the magic, the version and a caller-supplied context.
 
-use crate::{remove_if_present, temporaries, write_atomic};
+use crate::{remove_if_present, remove_temporaries, with_suffix, write_atomic};
 use chacha20poly1305::{
     aead::{AeadCore, AeadInPlace, OsRng},
     KeyInit, XChaCha20Poly1305, XNonce,
@@ -18,6 +18,7 @@ use zeroize::Zeroizing;
 
 const HEADER: &[u8; 6] = b"RPRC\x01\x00";
 const NONCE: usize = 24;
+const TEMPORARY: &str = ".tmp.";
 
 pub struct Sealed {
     path: PathBuf,
@@ -56,14 +57,12 @@ impl Sealed {
             .encrypt_in_place_detached(&nonce, &aad(context), &mut file[start..])
             .map_err(|_| io::Error::other("value too large to encrypt"))?;
         file.extend(tag);
-        write_atomic(&self.path, &file)
+        write_atomic(&self.path, &with_suffix(&self.path, TEMPORARY), &file)
     }
 
     /// Deletes the file at `path` and what killed runs left of it.
     pub fn discard(path: &Path) -> io::Result<()> {
-        for file in temporaries(path)? {
-            remove_if_present(&file)?;
-        }
+        remove_temporaries(&with_suffix(path, TEMPORARY))?;
         remove_if_present(path)
     }
 
