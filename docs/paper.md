@@ -125,6 +125,9 @@ conclusions from that run. See [resume.md](resume.md) for all measurements.
 Resuming before the quotient saves little, since only the multi-scalar multiplications are skipped. Small jobs may gain
 nothing from an early checkpoint.
 
+**Randomness.** Filling the random polynomial, the only site that draws n values, takes 1-11% longer than in stock halo2.
+At k = 20 with 8 threads that is about 6 ms of a 32 s proof.
+
 **Memory.** Peak memory at k = 20 fell from 4.6 GB to 1.6 GB, and by the same 64% at k = 14, 16 and 18. The price is
 time: 11% at k = 14. Streaming the SRS lowers the peak by a further 7-8%.
 

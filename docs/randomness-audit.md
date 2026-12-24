@@ -38,6 +38,26 @@ girmez.
 3. **Prover dışındaki `OsRng`:** `kzg/strategy.rs` içindeki kullanım toplu doğrulamaya (verifier) ait;
    `ParamsKZG::new` ise SRS üretimine. Proof byte'larını etkilemezler.
 
+## Türetmenin maliyeti
+
+Proof başına `n` değer çeken tek yer 9 numaradır; diğerleri sütun başına birkaç satırdır. O adımın değer üretimi, stok
+yöntemle (thread başına bir ChaCha20 üreteci) dönüşümlü ölçüldü. Apple M1, 21 çalıştırmanın ortancası:
+
+| k | 1 thread: stok → indeksli | 8 thread: stok → indeksli |
+|---|---|---|
+| 14 | 4,38 → 4,71 ms | 1,30 → 1,31 ms |
+| 16 | 16,90 → 18,76 ms | 4,45 → 4,80 ms |
+| 18 | 55,45 → 60,08 ms | 16,62 → 17,56 ms |
+| 20 | 254,86 → 279,51 ms | 90,40 → 95,80 ms |
+
+Fark %1-11 arasında. Ölçüm sırasında makine boş değildi; k = 18 ve 20'nin tekrarında mutlak süreler değişti, fark yine
+%8-10 çıktı. 8 thread'de k = 20'deki fark yaklaşık 6 ms'dir; aynı boyutta Merkle proof'u yaklaşık 32 saniye sürüyor.
+İş anahtarının ve etiketlerin hesaplanması buna dahil değildir.
+
+```bash
+cargo run --release -p reprove-halo2 --example derivation_cost
+```
+
 ## Tasarım dokümanından sapmalar
 
 - **İş anahtarı `vk_digest` ve şema sürümünü de içeriyor.** Dokümandaki `K = PRF(seed; pp, x, H(w))`
