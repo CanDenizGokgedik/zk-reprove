@@ -144,16 +144,23 @@ time: 11% at k = 14. Streaming the SRS lowers the peak by a further 7-8%.
 
 ## 9. Related work
 
-All entries come from the project's design notes and need to be read again before publication.
-
-- *Resettable Non-Interactive Zero-Knowledge: Attacks and Defenses*, ePrint 2026/1036 **[check]**: defines resets and
-  derives the prover's randomness from its inputs. We could not access the text; how our derivation relates to its
-  compiler is open.
-- HC-STARK **[check]**: byte-identical resume after a crash, in a configuration without zero knowledge.
-- Vega **[check]**: equal proofs across implementations given equal randomness.
-- push0 **[check]**: reassignment of proving jobs between machines.
-- CRIU **[check]**: checkpoints of whole processes.
-- FSCQ and Perennial **[check]**: verified crash safety for storage systems.
+- B. Abdolmaleki, M. Campanelli, Q. Dao, S. Mohammadi, N. Roustaeifar, *Resettable Non-Interactive Zero-Knowledge:
+  Attacks and Defenses*, [ePrint 2026/1036](https://eprint.iacr.org/2026/1036). Defines strong resettable zero
+  knowledge, against adversaries that reset part of the prover's randomness, attacks widely used constructions and gives
+  a generic PRF-based defense. This is the closest work: a resumed prover is a prover that was reset. **[check]** We
+  know only the abstract and an author's summary; how our derivation relates to the defense is open.
+- [hc-stark](https://github.com/logannye/hc-stark), a prover built on Plonky3. Its README describes typed checkpoints
+  that preserve the challenger state and tests that compare the bytes of resumed and uninterrupted proofs. It does not
+  mention zero knowledge or blinding, which is the part we address. We did not run it.
+- M. Ahmadvand, R. Pajnič, C.-L. Chiu, *push0: Scalable and Fault-Tolerant Orchestration for Zero-Knowledge Proof
+  Generation*, [arXiv 2602.16338](https://arxiv.org/abs/2602.16338). Schedules proving tasks over many machines and
+  loses no task when its dispatchers or collectors crash. It works on whole tasks; we resume inside one.
+- [CRIU](https://man.archlinux.org/man/criu.8.en) saves a running process tree to files and restores it. The images hold
+  the process's state, for a prover including its witness and randomness, and the restored process is the same program
+  with the same threads.
+- H. Chen et al., *Using Crash Hoare Logic for Certifying the FSCQ File System*, SOSP 2015, and T. Chajed et al.,
+  *Verifying Concurrent, Crash-Safe Systems with Perennial*, SOSP 2019. Machine-checked proofs of crash safety for
+  implementations. We only check a model of ours.
 
 ## 10. Conclusion
 
