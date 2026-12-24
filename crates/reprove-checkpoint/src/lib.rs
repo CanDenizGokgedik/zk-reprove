@@ -28,7 +28,8 @@ use std::{
 use zeroize::Zeroizing;
 
 const MAGIC: &[u8; 4] = b"RPRV";
-pub const FORMAT_VERSION: u16 = 1;
+/// 2: tags are hashed in blocks.
+pub const FORMAT_VERSION: u16 = 2;
 const HEADER: usize = 4 + 2 + 32 + 4;
 const MAC: usize = 32;
 
