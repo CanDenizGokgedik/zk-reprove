@@ -115,7 +115,8 @@ between x86-64 and ARM64 in both directions; from two processes at once; from da
 a real process repeatedly. The result was always the reference proof. These tests use small
 circuits (k = 6 to 11). At k = 16, a job stopped halfway through the quotient on x86-64 or ARM64 Linux and finished on
 the other gave the proof made on the M1. A script also killed a k = 17 job every few saves, again with the same proof at
-the end.
+the end. In CI, a file system holding the checkpoint is shut down after every save, dropping all writes not yet synced:
+in 18 such cuts each on ext4 and XFS, no reported save was lost. With syncs switched off, all were.
 
 **Time.** Times relative to a restart without checkpoints:
 
@@ -147,7 +148,8 @@ time: 11% at k = 14. Streaming the SRS lowers the peak by a further 7-8%.
 - One prover and one commitment scheme. Times are for one circuit; the tests add two small ones. No comparison with other resumable provers.
 - All times come from one laptop. Architecture independence was tested at k = 8, 11 and 16 only, on
   x86-64 and ARM64.
-- Power loss was not tested, only killed processes.
+- Power loss was simulated by shutting a file system down. Disks that report a sync before the data is safe are not
+  covered.
 - The security argument and the code have not been independently reviewed.
 
 ## 9. Related work

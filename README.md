@@ -104,6 +104,7 @@ cargo run --release -p reprove-halo2 --bin resume -- \
 ```
 
 `scripts/kill_and_resume.sh` kills a larger job again and again and compares the proofs.
+`scripts/power_loss.sh` (Linux, root) does so with simulated power cuts; CI runs it on ext4 and XFS.
 
 ## Layout
 
@@ -115,7 +116,7 @@ cargo run --release -p reprove-halo2 --bin resume -- \
 | `crates/reprove-halo2` | Library interface, resumable MSM engine, test and Merkle circuits, experiments |
 | `halo2` | PSE halo2 with snark-stream's streaming changes, plus the patch below |
 | `halo2-stream` | Streaming support from snark-stream, with checksums added |
-| `scripts` | Kill-and-resume check at a larger size |
+| `scripts` | Kill-and-resume check at a larger size, power loss check |
 | `spec` | TLA+ model of checkpoint and resume |
 | `patches` | The change ReProve makes to the halo2 fork |
 
