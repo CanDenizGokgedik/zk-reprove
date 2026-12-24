@@ -10,7 +10,7 @@ fresh ones. We describe ReProve, a change to the PSE halo2 prover (KZG, SHPLONK)
 finishes with the same proof, byte for byte, as an uninterrupted run. It may continue with another thread count, with
 the SRS in memory or on disk and, on the two small circuits we tested, on another CPU architecture. Every blinding
 value is a function of a secret job key and its position, so checkpoints hold no randomness. The proof format and the
-verifier are unchanged. On a Poseidon Merkle membership circuit with 2^18 rows, checkpoints add 8% to the proving time.
+verifier are unchanged. On a Poseidon Merkle membership circuit with 2^18 rows, checkpoints add 1-2% to the proving time.
 Resuming takes 52% of a restart once the quotient polynomial is done and 16% at the very end, but still 86% before the
 quotient starts. A TLA+ model of the checkpoint logic holds for all interleavings of two processes with crashes and a
 tampered disk, within small bounds.
@@ -83,7 +83,8 @@ commitments before it.
 **Memory.** Because parts are computed one at a time, the proving key no longer needs its polynomials over the extended
 domain. They are derived per part and dropped.
 
-**Files.** Writes go to a temporary file that is synced and renamed. Checkpoints carry a MAC. A file that is damaged or
+**Files.** A separate thread writes the files in order, so the prover does not wait for the disk; a crash loses at most the
+few saves still queued. Writes go to a temporary file that is synced and renamed. Checkpoints carry a MAC. A file that is damaged or
 belongs to another job is moved aside, and the job starts over.
 
 ## 6. Model
@@ -113,13 +114,14 @@ a real process repeatedly. The result was always the reference proof. These test
 | | k = 14 | k = 16 | k = 18 |
 |---|---|---|---|
 | Proof without checkpoints | 0.50 s | 1.89 s | 7.27 s |
-| Overhead of writing checkpoints | +30% | +5% | +8% |
+| Overhead of writing checkpoints | +4% | +1% | +1% |
 | Interrupted before the quotient | 105% | 82% | 86% |
 | Two of five quotient parts done | 82% | 67% | 87% |
 | Quotient done | 58% | 46% | 52% |
 | Interrupted at the very end | 15% | 15% | 16% |
 
-The numbers carry a few points of noise. At k = 20 a proof took 32 s, but the machine was swapping, so we do not draw
+The numbers carry a few points of noise. The overhead was measured on a later version than the rest: it was 20-22% at
+k = 14 while the prover waited for the disk. At k = 20 a proof took 32 s, but the machine was swapping, so we do not draw
 conclusions from that run. See [resume.md](resume.md) for all measurements.
 
 An interruption can save at most the share of the run that came before it. Before the quotient that share is 25-31%, and

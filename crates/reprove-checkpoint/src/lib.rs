@@ -75,6 +75,20 @@ pub struct Checkpoint {
     entries: Vec<Entry>,
 }
 
+/// See [`Checkpoint::prepare`].
+pub struct Prepared {
+    path: PathBuf,
+    temporary: PathBuf,
+    bytes: Vec<u8>,
+}
+
+impl Prepared {
+    /// As [`Checkpoint::save`].
+    pub fn write(&self) -> io::Result<()> {
+        write_atomic(&self.path, &self.temporary, &self.bytes)
+    }
+}
+
 impl Checkpoint {
     /// Loads the checkpoint at `path`, or starts an empty one if there is none.
     ///
@@ -149,8 +163,16 @@ impl Checkpoint {
 
     /// Replaces the file atomically: a crash leaves the previous checkpoint or this one.
     pub fn save(&self) -> io::Result<()> {
-        let temporary = temporary_prefix(&self.path, &self.job_id);
-        write_atomic(&self.path, &temporary, &self.encode())
+        self.prepare().write()
+    }
+
+    /// The checkpoint as it is now, to be written later or on another thread.
+    pub fn prepare(&self) -> Prepared {
+        Prepared {
+            path: self.path.clone(),
+            temporary: temporary_prefix(&self.path, &self.job_id),
+            bytes: self.encode(),
+        }
     }
 
     fn mac(&self, data: &[u8]) -> blake2b_simd::Hash {

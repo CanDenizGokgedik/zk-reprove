@@ -37,14 +37,15 @@ Measured on a batched Merkle membership circuit (Poseidon with circomlib's param
 
 | | k = 14 | k = 16 | k = 18 |
 |---|---|---|---|
-| Overhead of writing checkpoints | +30% | +5% | +8% |
+| Overhead of writing checkpoints | +4% | +1% | +1% |
 | Interrupted 25-31% into the run, before the quotient | 105% | 82% | 86% |
 | Interrupted 40-45% into the run, 2 of 5 quotient parts saved | 82% | 67% | 87% |
 | Interrupted 63-69% into the run, quotient just finished | 58% | 46% | 52% |
 | Interrupted at the very end | 15% | 15% | 16% |
 
 Savings before the quotient are limited, because only the commitments are skipped there; small
-jobs may gain nothing. Expect a few points of noise in these numbers. See
+jobs may gain nothing. Expect a few points of noise in these numbers;
+the overhead was measured later than the rest. See
 [docs/resume.md](docs/resume.md) for the design, the tests and the limits.
 
 ## Roadmap
