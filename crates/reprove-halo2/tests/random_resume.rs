@@ -5,9 +5,9 @@
 //! Every scenario follows from its number. To look for more, set `SCENARIOS`, for example to
 //! `1000..2000`.
 
-use rand_core::RngCore;
+use rand_chacha::ChaCha20Rng;
+use rand_core::{RngCore, SeedableRng};
 use reprove_halo2::{resume::Saved, Job};
-use reprove_rand::RandomnessSource;
 use std::{
     collections::BTreeMap,
     fs,
@@ -26,7 +26,7 @@ impl Random {
     fn new(scenario: u64) -> Self {
         let mut key = [0; 32];
         key[..8].copy_from_slice(&scenario.to_le_bytes());
-        Self(Box::new(RandomnessSource::from_key(key).sequential_rng()))
+        Self(Box::new(ChaCha20Rng::from_seed(key)))
     }
 
     fn below(&mut self, n: usize) -> usize {

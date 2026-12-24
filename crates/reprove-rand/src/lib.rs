@@ -3,9 +3,13 @@
 //! Every blinding value is a function of `(job key, label, index)` only, so the
 //! order, chunking and thread on which values are produced cannot affect them.
 //!
-//! * Job key: `K = PRF(seed; scheme, pp, vk, x, H(w))`, with keyed BLAKE2b as the PRF.
-//! * Value: `r = ChaCha20(key = K, stream = label)`, 64-byte block number `index`,
-//!   reduced modulo the field order.
+//! * Job key: `K = PRF(seed; scheme, pp, vk, H(w), x)`, with keyed BLAKE2b as the PRF.
+//! * Blinding key: the prover draws it from `ChaCha20(key = PRF(K; "prover-rng"))`.
+//! * Value: `r = ChaCha20(key = blinding key, stream = label)`, 64-byte block number
+//!   `index`, reduced modulo the field order.
+//!
+//! No key is used with both algorithms: [`JobKey`] keys only BLAKE2b and
+//! [`RandomnessSource`] only ChaCha20.
 
 use ff::FromUniformBytes;
 use rand_chacha::ChaCha20Rng;
@@ -15,7 +19,7 @@ use zeroize::Zeroizing;
 /// Version of the derivation *and* of the label assignment. It is bound into the job
 /// key, so changing where a value is used can never reuse an old value elsewhere.
 /// Bump it whenever a label's meaning changes.
-pub const SCHEME_VERSION: u32 = 3;
+pub const SCHEME_VERSION: u32 = 4;
 
 const PERSONAL: &[u8; 16] = b"ReProve-job-key\0";
 const SUBKEY_PERSONAL: &[u8; 16] = b"ReProve-subkey\0\0";
@@ -60,8 +64,6 @@ pub enum BlindKind {
     ShuffleProductRows = 13,
     ShuffleProductBlind = 14,
     QuotientBlind = 15,
-    /// Sequential stream handed to APIs that take an `RngCore`.
-    SequentialRng = 255,
 }
 
 impl BlindKind {
@@ -69,7 +71,6 @@ impl BlindKind {
     fn phase(self) -> u8 {
         use BlindKind::*;
         match self {
-            SequentialRng => 0,
             AdviceRows | AdviceBlind => 1,
             LookupInputRows | LookupInputBlind | LookupTableRows | LookupTableBlind => 2,
             PermutationProductRows
@@ -115,27 +116,18 @@ impl Label {
     }
 }
 
-/// Position-indexed source of randomness.
-///
-/// The key is wiped on drop. `ChaCha20Rng` does not wipe its own state, so short-lived
-/// copies remain in memory; reading process memory is outside the threat model.
-///
-/// With the `audit` feature, asking one source twice for the same value panics: within
-/// one proving run that would mean two polynomials share a mask.
-pub struct RandomnessSource {
-    key: Zeroizing<[u8; 32]>,
-    #[cfg(feature = "audit")]
-    used: std::sync::Mutex<std::collections::HashSet<(Label, u64)>>,
-}
+/// The secret key `K` of one job. It only ever keys BLAKE2b: whatever the job needs, including the
+/// blinding, gets a key of its own from [`Self::subkey`].
+pub struct JobKey(Zeroizing<[u8; 32]>);
 
-impl std::fmt::Debug for RandomnessSource {
+impl std::fmt::Debug for JobKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("RandomnessSource(<secret>)")
+        f.write_str("JobKey(<secret>)")
     }
 }
 
-impl RandomnessSource {
-    /// Derives the job key. `x` is the canonical encoding of the public inputs.
+impl JobKey {
+    /// `x` is the canonical encoding of the public inputs.
     pub fn derive(
         seed: &Seed,
         pp_digest: &[u8; 32],
@@ -155,10 +147,49 @@ impl RandomnessSource {
             .update(w_digest)
             .update(x)
             .finalize();
-        Self::from_key(hash.as_bytes().try_into().expect("32-byte hash"))
+        Self(Zeroizing::new(
+            hash.as_bytes().try_into().expect("32-byte hash"),
+        ))
     }
 
-    /// Uses an already uniform secret key directly.
+    /// An independent key for one purpose, such as authenticating checkpoints.
+    pub fn subkey(&self, purpose: &str) -> [u8; 32] {
+        let hash = blake2b_simd::Params::new()
+            .hash_length(32)
+            .personal(SUBKEY_PERSONAL)
+            .key(&self.0[..])
+            .hash(purpose.as_bytes());
+        hash.as_bytes().try_into().expect("32-byte hash")
+    }
+
+    /// The generator to hand to the prover, which draws only the key of its
+    /// [`RandomnessSource`] from it.
+    pub fn prover_rng(&self) -> ChaCha20Rng {
+        ChaCha20Rng::from_seed(self.subkey("prover-rng"))
+    }
+}
+
+/// Position-indexed source of randomness. Its key is used for nothing else.
+///
+/// The key is wiped on drop. `ChaCha20Rng` does not wipe its own state, so short-lived
+/// copies remain in memory; reading process memory is outside the threat model.
+///
+/// With the `audit` feature, asking one source twice for the same value panics: within
+/// one proving run that would mean two polynomials share a mask.
+pub struct RandomnessSource {
+    key: Zeroizing<[u8; 32]>,
+    #[cfg(feature = "audit")]
+    used: std::sync::Mutex<std::collections::HashSet<(Label, u64)>>,
+}
+
+impl std::fmt::Debug for RandomnessSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RandomnessSource(<secret>)")
+    }
+}
+
+impl RandomnessSource {
+    /// `key` must be uniform and secret.
     pub fn from_key(key: [u8; 32]) -> Self {
         Self {
             key: Zeroizing::new(key),
@@ -186,22 +217,6 @@ impl RandomnessSource {
         }
         let mut rng = self.rng_at(label, start);
         out.iter_mut().for_each(|v| *v = next(&mut rng));
-    }
-
-    /// A sequential generator, for APIs that take an `RngCore`. Reproducible only as long
-    /// as the consumer draws in a fixed order.
-    pub fn sequential_rng(&self) -> ChaCha20Rng {
-        self.rng_at(Label::new(BlindKind::SequentialRng, 0, 0), 0)
-    }
-
-    /// An independent key for a use other than blinding, such as authenticating checkpoints.
-    pub fn subkey(&self, purpose: &str) -> [u8; 32] {
-        let hash = blake2b_simd::Params::new()
-            .hash_length(32)
-            .personal(SUBKEY_PERSONAL)
-            .key(&self.key[..])
-            .hash(purpose.as_bytes());
-        hash.as_bytes().try_into().expect("32-byte hash")
     }
 
     fn rng_at(&self, label: Label, index: u64) -> ChaCha20Rng {
@@ -232,8 +247,15 @@ mod tests {
         column: 0,
     };
 
+    fn job_key() -> JobKey {
+        JobKey::derive(&Seed::new([7; 32]), &[1; 32], &[2; 32], b"x", &[3; 32])
+    }
+
+    /// Keyed as in the prover.
     fn source() -> RandomnessSource {
-        RandomnessSource::derive(&Seed::new([7; 32]), &[1; 32], &[2; 32], b"x", &[3; 32])
+        let mut key = [0; 32];
+        job_key().prover_rng().fill_bytes(&mut key);
+        RandomnessSource::from_key(key)
     }
 
     #[test]
@@ -249,7 +271,7 @@ mod tests {
         let labels = [
             L,
             Label {
-                kind: BlindKind::SequentialRng,
+                kind: BlindKind::VanishingBlind,
                 ..L
             },
             Label { circuit: 1, ..L },
@@ -266,7 +288,7 @@ mod tests {
     #[test]
     fn every_job_input_changes_the_key() {
         let d = |s, pp, vk, x: &[u8], w| {
-            *RandomnessSource::derive(&Seed::new([s; 32]), &[pp; 32], &[vk; 32], x, &[w; 32]).key
+            *JobKey::derive(&Seed::new([s; 32]), &[pp; 32], &[vk; 32], x, &[w; 32]).0
         };
         let keys = HashSet::from([
             d(0, 0, 0, b"", 0),
@@ -318,8 +340,8 @@ mod tests {
         assert_eq!(
             [hex(0), hex(12345)],
             [
-                "7ddf2965914d4136b97585f0dd4f1830fd4eb51a0c9302fc12f804eca1327822",
-                "7035f980e6d7dc2c63552e2d56ccee8d2c8464dd1d8379511e5ac813d3b1db01",
+                "ba616c294b10e252505226317c546d9deb74a2757ebded74f5a995ee16e2ae06",
+                "6164c4dbf9ed88b4240ea93d5d78fc4beb1660b381ca7b5c7b4da82e07ecc30e",
             ]
         );
     }

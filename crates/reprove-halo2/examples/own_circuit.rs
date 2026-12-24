@@ -16,6 +16,8 @@ use halo2curves::{
     bn256::{Bn256, Fr, G1Affine},
     ff::PrimeField,
 };
+use rand_chacha::ChaCha20Rng;
+use rand_core::SeedableRng;
 use reprove_halo2::prover::{params_digest, Job};
 
 pub const K: u32 = 6;
@@ -83,7 +85,7 @@ impl Circuit<Fr> for Factors {
 }
 
 pub fn setup() -> (ParamsKZG<Bn256>, ProvingKey<G1Affine>) {
-    let rng = reprove_rand::RandomnessSource::from_key([1; 32]).sequential_rng();
+    let rng = ChaCha20Rng::from_seed([1; 32]);
     let params = ParamsKZG::<Bn256>::setup(K, rng);
     let vk = keygen_vk(&params, &Factors::default()).expect("keygen_vk");
     let pk = keygen_pk(&params, vk, &Factors::default()).expect("keygen_pk");

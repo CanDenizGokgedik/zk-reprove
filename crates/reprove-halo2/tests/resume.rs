@@ -215,7 +215,7 @@ fn read_handoff(circuit: &str) -> Vec<(Saved, Files)> {
 /// Size of the job that is handed over only once, halfway through the quotient.
 const LARGE_K: u32 = 16;
 /// Its proof, as made on an Apple M1. Changes with `SCHEME_VERSION`.
-const LARGE_PROOF: &str = "7a37a1925df8c3d4a479d2fefcd9de1961674a199d2bdc96221fa0b142d6db32";
+const LARGE_PROOF: &str = "4f79614af9b940c156cefb8c39f267a2b7058bc38d93ae12bfdcd3cd1e106c7c";
 
 /// E4, first half. CI runs the second half on the other architecture.
 #[test]

@@ -644,6 +644,7 @@ dependencies = [
  "halo2_middleware",
  "halo2_proofs",
  "halo2curves",
+ "rand_chacha",
  "rand_core",
  "rayon",
  "reprove-checkpoint",
