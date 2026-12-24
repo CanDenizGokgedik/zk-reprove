@@ -119,3 +119,17 @@ jobs:
       - run: >
           cargo clippy --workspace --all-targets --locked --no-deps
           --features reprove-halo2/audit -- -D warnings
+
+  model:
+    name: TLA+ model
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download TLC 1.8.0
+        run: |
+          curl -sfLo "$RUNNER_TEMP/tla2tools.jar" https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+          echo "b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7  $RUNNER_TEMP/tla2tools.jar" | sha256sum -c
+      - run: spec/check.sh "$RUNNER_TEMP/tla2tools.jar"
