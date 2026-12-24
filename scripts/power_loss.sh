@@ -10,7 +10,7 @@ set -euo pipefail
 fs=$1
 k=${2:-14}
 cd "$(dirname "$0")/.."
-cargo build --release --quiet --locked -p reprove-halo2 --bin resume -p reprove-seed
+cargo build --release --quiet --locked -p reprove-halo2 -p reprove-seed --bins
 bin=$PWD/target/release
 dir=$(mktemp -d)
 mnt=$dir/mnt

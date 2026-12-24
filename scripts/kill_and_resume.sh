@@ -5,7 +5,7 @@
 set -eu
 k=${1:-17}
 cd "$(dirname "$0")/.."
-cargo build --release --quiet -p reprove-halo2 --bin resume -p reprove-seed
+cargo build --release --quiet -p reprove-halo2 -p reprove-seed --bins
 bin=$PWD/target/release
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
