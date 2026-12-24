@@ -48,7 +48,7 @@ use halo2curves::{
 };
 use rand_core::RngCore;
 use reprove_checkpoint::{Checkpoint, Keys, Rejection, Sealed};
-use reprove_rand::{RandomnessSource, Seed};
+use reprove_rand::{JobKey, Seed};
 use std::{
     fmt, io,
     panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
@@ -127,7 +127,7 @@ pub struct Job<'a, C> {
     circuits: &'a [C],
     instances: &'a [Vec<Vec<Fr>>],
     multiopen: Multiopen,
-    source: RandomnessSource,
+    key: JobKey,
 }
 
 impl<'a, C: Circuit<Fr>> Job<'a, C> {
@@ -178,7 +178,7 @@ impl<'a, C: Circuit<Fr>> Job<'a, C> {
         if multiopen == Multiopen::Gwc {
             x.extend(b"GWC");
         }
-        let source = RandomnessSource::derive(
+        let key = JobKey::derive(
             seed,
             params_digest,
             &digest(pk.get_vk().transcript_repr().to_repr().as_ref()),
@@ -191,13 +191,13 @@ impl<'a, C: Circuit<Fr>> Job<'a, C> {
             circuits,
             instances,
             multiopen,
-            source,
+            key,
         }
     }
 
     /// Proves without a checkpoint.
     pub fn prove(&self) -> Result<Vec<u8>, Error> {
-        self.prove_with(self.source.sequential_rng(), H2cEngine::new())
+        self.prove_with(self.key.prover_rng(), H2cEngine::new())
     }
 
     /// Proves while keeping a checkpoint at `path`, continuing from it if it is usable.
@@ -208,20 +208,20 @@ impl<'a, C: Circuit<Fr>> Job<'a, C> {
         path: &Path,
         on_save: impl FnMut(Saved) + Send,
     ) -> Result<Resumed, Error> {
-        let source = &self.source;
+        let key = &self.key;
         let keys = Keys {
-            job_id: source.subkey("job-id"),
-            mac: source.subkey("checkpoint-mac"),
+            job_id: key.subkey("job-id"),
+            mac: key.subkey("checkpoint-mac"),
         };
         let (checkpoint, rejection) = Checkpoint::open(path, keys).map_err(Error::Checkpoint)?;
         let files = Files {
             quotient_path: self.quotient_prefix(path),
-            quotient_key: source.subkey("quotient-cache"),
-            tag_key: source.subkey("commitment-tag"),
+            quotient_key: key.subkey("quotient-cache"),
+            tag_key: key.subkey("commitment-tag"),
         };
         let result = catch_unwind(AssertUnwindSafe(|| {
             with_checkpoint(H2cEngine::new(), checkpoint, files, on_save, |engine| {
-                self.prove_with(source.sequential_rng(), engine)
+                self.prove_with(key.prover_rng(), engine)
             })
         }));
         let (proof, stats) = match result {
@@ -265,14 +265,14 @@ impl<'a, C: Circuit<Fr>> Job<'a, C> {
     /// Deletes this job's files, including what its killed runs left behind. Call it once the
     /// proof is stored safely. A run of the same job still in progress can no longer be resumed.
     pub fn discard_checkpoint(&self, path: &Path) -> io::Result<()> {
-        Checkpoint::discard(path, &self.source.subkey("job-id"))?;
+        Checkpoint::discard(path, &self.key.subkey("job-id"))?;
         (0..self.quotient_parts())
             .try_for_each(|part| Sealed::discard(&self.quotient_path(path, part)))
     }
 
     /// Named after the job, so that jobs sharing a checkpoint path do not evict each other.
     fn quotient_prefix(&self, path: &Path) -> PathBuf {
-        let id: String = self.source.subkey("job-id")[..8]
+        let id: String = self.key.subkey("job-id")[..8]
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();

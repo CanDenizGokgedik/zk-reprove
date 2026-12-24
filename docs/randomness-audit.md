@@ -79,8 +79,8 @@ differs from it in these points:
   several circuits, the same column of two circuits would have received the same mask. The remaining
   16 bits became the circuit index.
 - **The key passes through an RNG.** To keep the signature of `create_proof` unchanged, the prover
-  does not take K directly; it uses the first 32 bytes of an RNG started from K as its key. The
-  result still depends only on K.
+  does not take K directly; it uses the first 32 bytes of an RNG as its key. That RNG is started
+  from a subkey of K, so the result still depends only on K.
 
 ## Checking that no mask is used twice
 

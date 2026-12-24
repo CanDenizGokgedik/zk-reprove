@@ -6,6 +6,8 @@
 //! seeded in turn. Reports medians of 21 alternating runs.
 
 use halo2curves::{bn256::Fr, ff::Field};
+use rand_chacha::ChaCha20Rng;
+use rand_core::SeedableRng;
 use rayon::prelude::*;
 use reprove_rand::{BlindKind, Label, RandomnessSource};
 use std::{hint::black_box, time::Instant};
@@ -16,7 +18,7 @@ fn stock(out: &mut [Fr], chunk: usize) {
     out.par_chunks_mut(chunk).enumerate().for_each(|(i, out)| {
         let mut key = [7; 32];
         key[..8].copy_from_slice(&(i as u64).to_le_bytes());
-        let mut rng = RandomnessSource::from_key(key).sequential_rng();
+        let mut rng = ChaCha20Rng::from_seed(key);
         out.iter_mut().for_each(|v| *v = Fr::random(&mut rng));
     });
 }

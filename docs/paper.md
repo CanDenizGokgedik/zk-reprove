@@ -60,9 +60,10 @@ ReProve gives one.
     K = PRF(seed; version, H(pp), H(vk), H(w), x)
     r = ChaCha20(K', stream = label, block = index) mod p
 
-K' is a key drawn from K. The label names the phase, the kind of value, the circuit and the column. The index is the
-row. Any thread can compute any value at any time. Binding the verifying key and the scheme version into K keeps two
-circuits, or two versions of the software, from using the same masks for different polynomials.
+K' is a key derived from K; no key is used with two algorithms. The label names the phase, the kind of value, the
+circuit and the column. The index is the row. Any thread can compute any value at any time. Binding the verifying key
+and the scheme version into K keeps two circuits, or two versions of the software, from using the same masks for
+different polynomials.
 
 [security.md](security.md) argues that these proofs hide the witness as stock proofs do. The argument needs one property
 from the application: the hashed witness must determine everything the circuit assigns. If it does not, two runs of one

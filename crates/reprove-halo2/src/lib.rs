@@ -18,8 +18,9 @@ use halo2_proofs::{
 };
 use halo2curves::bn256::{Bn256, Fr, G1Affine};
 use prover::{Multiopen, Resumed};
-use rand_core::RngCore;
-use reprove_rand::{RandomnessSource, Seed};
+use rand_chacha::ChaCha20Rng;
+use rand_core::{RngCore, SeedableRng};
+use reprove_rand::Seed;
 use resume::Saved;
 use std::{
     io,
@@ -194,7 +195,7 @@ impl<C: Workload> ProvingJob<C> {
 
     /// A single proof for `count` identical circuits with identical witnesses.
     pub fn with_circuits(k: u32, seed: [u8; 32], count: usize) -> Self {
-        let srs_rng = RandomnessSource::from_key([0x5a; 32]).sequential_rng();
+        let srs_rng = ChaCha20Rng::from_seed([0x5a; 32]);
         let params = ParamsKZG::<Bn256>::setup(k, srs_rng);
         let params_digest = prover::params_digest(&params);
         let circuit = C::new(k);
