@@ -46,5 +46,5 @@ hesaplanmasıdır. Ayrıca ikinci bir ret, önceki `.rejected` dosyasının üze
 yollar kullanın.
 
 ```bash
-spec/check.sh tla2tools.jar   # TLA+ 1.8.0, Java gerekir
+spec/check.sh tla2tools.jar   # TLA+ 1.7.4, Java gerekir
 ```
