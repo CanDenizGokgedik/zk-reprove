@@ -28,6 +28,14 @@ pub struct StreamingSrs {
     pub g_lagrange_path: std::path::PathBuf,
     /// Streaming chunk size (bases held resident per read).
     pub block: usize,
+    /// Checksums of the two files, if this process wrote them.
+    checksums: Option<[Vec<halo2_stream::msm::Checksum>; 2]>,
+}
+
+/// `commit` and `commit_lagrange` cannot return an error, so a file that cannot be read or was
+/// changed unwinds with the [`io::Error`] as its payload. The panic hook does not run.
+fn srs_unusable<T>(error: io::Error) -> T {
+    std::panic::resume_unwind(Box::new(error))
 }
 
 /// These are the public parameters for the polynomial commitment scheme.
@@ -410,12 +418,14 @@ where
         let g_lagrange_path = g_lagrange_path.into();
         halo2_stream::msm::write_bases(&g_path, &self.g)?;
         halo2_stream::msm::write_bases(&g_lagrange_path, &self.g_lagrange)?;
+        let checksums = [&self.g, &self.g_lagrange].map(|g| halo2_stream::msm::checksums(g, block));
         self.g = Vec::new();
         self.g_lagrange = Vec::new();
         self.streaming = Some(StreamingSrs {
             g_path,
             g_lagrange_path,
             block,
+            checksums: Some(checksums),
         });
         Ok(())
     }
@@ -462,6 +472,7 @@ where
                 g_path: g_path.into(),
                 g_lagrange_path: g_lagrange_path.into(),
                 block,
+                checksums: None,
             }),
         }
     }
@@ -495,8 +506,9 @@ where
                     &s.g_lagrange_path,
                     &scalars,
                     s.block,
+                    s.checksums.as_ref().map(|[_, g_lagrange]| &g_lagrange[..]),
                 )
-                .expect("streaming commit_lagrange")
+                .unwrap_or_else(srs_unusable)
             });
         }
         let mut scalars = Vec::with_capacity(poly.len());
@@ -562,8 +574,13 @@ where
         if let Some(s) = &self.streaming {
             let scalars: Vec<E::Fr> = poly.iter().copied().collect();
             return engine.commitment(&scalars, &mut || {
-                halo2_stream::msm::msm_ooc_bases::<E::G1Affine>(&s.g_path, &scalars, s.block)
-                    .expect("streaming commit")
+                halo2_stream::msm::msm_ooc_bases::<E::G1Affine>(
+                    &s.g_path,
+                    &scalars,
+                    s.block,
+                    s.checksums.as_ref().map(|[g, _]| &g[..]),
+                )
+                .unwrap_or_else(srs_unusable)
             });
         }
         let mut scalars = Vec::with_capacity(poly.len());

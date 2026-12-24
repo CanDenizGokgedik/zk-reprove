@@ -51,6 +51,7 @@ use reprove_checkpoint::{Checkpoint, Keys, Rejection, Sealed};
 use reprove_rand::{RandomnessSource, Seed};
 use std::{
     fmt, io,
+    panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     path::{Path, PathBuf},
 };
 
@@ -69,6 +70,10 @@ pub enum Error {
     Proof(ProofError),
     /// An existing checkpoint could not be read or moved aside.
     Checkpoint(io::Error),
+    /// The SRS is streamed from disk, and a file could not be read or is not the one that
+    /// `ParamsKZG::enable_streaming` wrote. The checkpoint stays good: restore the files and
+    /// prove again.
+    Srs(io::Error),
 }
 
 impl fmt::Display for Error {
@@ -76,6 +81,7 @@ impl fmt::Display for Error {
         match self {
             Self::Proof(e) => write!(f, "proving failed: {e}"),
             Self::Checkpoint(e) => write!(f, "the checkpoint cannot be used: {e}"),
+            Self::Srs(e) => write!(f, "the SRS cannot be read: {e}"),
         }
     }
 }
@@ -277,17 +283,26 @@ impl<'a, C: Circuit<Fr>> Job<'a, C> {
             .set_msm(msm)
             .build();
         let mut transcript = Blake2bWrite::<_, G1Affine, Challenge255<_>>::init(vec![]);
-        create_proof_with_engine::<Scheme, P, _, _, _, _, _>(
-            engine,
-            self.params,
-            self.pk,
-            self.circuits,
-            self.instances,
-            rng,
-            &mut transcript,
-        )
-        .map_err(Error::Proof)?;
-        Ok(transcript.finalize())
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            create_proof_with_engine::<Scheme, P, _, _, _, _, _>(
+                engine,
+                self.params,
+                self.pk,
+                self.circuits,
+                self.instances,
+                rng,
+                &mut transcript,
+            )
+        }));
+        match result {
+            Ok(Ok(())) => Ok(transcript.finalize()),
+            Ok(Err(e)) => Err(Error::Proof(e)),
+            // How the streaming code reports an unusable file.
+            Err(panic) => match panic.downcast::<io::Error>() {
+                Ok(e) => Err(Error::Srs(*e)),
+                Err(panic) => resume_unwind(panic),
+            },
+        }
     }
 }
 

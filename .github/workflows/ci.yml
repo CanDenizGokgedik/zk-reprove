@@ -99,7 +99,7 @@ jobs:
           workspaces: halo2
       # halo2/rust-toolchain asks for an older version than the one used here.
       - run: >
-          cargo +1.90 test --release --locked -p halo2_backend -p halo2_proofs
+          cargo +1.90 test --release --locked -p halo2_backend -p halo2_proofs -p halo2-stream
           --features halo2_backend/sanity-checks --lib --tests
         working-directory: halo2
 

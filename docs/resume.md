@@ -28,6 +28,10 @@ parçası `32 n` byte tutar.
 diğerinde sürdürülebilir. İş anahtarına giren SRS özeti, SRS bellekten çıkmadan önce bir kez alınır; yoksa iki mod
 farklı anahtar, dolayısıyla farklı proof üretirdi.
 
+Dosyalar yazılırken her bloğun özeti (BLAKE2b) bellekte tutulur ve her okumada karşılaştırılır. Dosya bozulmuş, kısalmış
+ya da değişmişse yanlış commitment hiç hesaplanmaz: iş `Error::Srs` ile durur. Checkpoint sağlam kalır; dosya
+düzeltilince iş kaldığı yerden sürer.
+
 ### Quotient, parça parça
 
 Commitment'lardan sonra en pahalı adım quotient polinomu h(X)'tir. Eskiden tek parça hesaplanıyordu ve ortasında
@@ -192,8 +196,9 @@ cargo run --release -p reprove-halo2 --example resume_cost merkle 14 16 18
 
 - Streaming SRS yalnızca küçük devrelerde (testler k = 8 ve 11, süre ölçümü k = 14 ve 16) denendi; Merkle
   devresinde tepe belleği yalnızca %7-8 azaltıyor ([memory.md](memory.md)).
-- SRS dosyalarının içeriği denetlenmiyor. Bozuk bir dosyayla hesaplanan commitment checkpoint'e de girer ve etiketi
-  tutar; çıkan proof doğrulanmaz. Böyle bir durumda checkpoint silinip iş baştan başlatılmalı.
+- SRS bellekteyse ya da dosyaları başka bir süreç yazdıysa (`streaming_params`) içeriği denetlenmez. Hesap sırasında
+  bozulan bir commitment checkpoint'e doğru etiketle girer ve çıkan proof doğrulanmaz. Bu yüzden her proof
+  yayımlanmadan önce doğrulanmalı; doğrulanmıyorsa checkpoint silinip iş baştan başlatılmalı.
 - snark-stream'in `SS_OOC_REPLACE` quotient yolu kullanılırsa quotient parçaları saklanmaz ve ara değerler diske
   şifresiz yazılır. ReProve bu yolu açmaz.
 - Quotient dosyaları toplam `d * n * 32` byte tutar: Merkle devresinde k = 20 için yaklaşık 168 MB. Seed'i ele

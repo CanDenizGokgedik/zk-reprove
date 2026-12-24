@@ -3,7 +3,7 @@
 //! Reports medians of three runs on all cores.
 
 use reprove_halo2::{resume::Saved, Job, MerkleJob, ProvingJob, Workload};
-use std::{fs, time::Instant};
+use std::{error::Error, fs, time::Instant};
 
 fn median_ms(mut run: impl FnMut()) -> f64 {
     let mut times = [0; 3].map(|_| {
@@ -15,7 +15,7 @@ fn median_ms(mut run: impl FnMut()) -> f64 {
     times[1]
 }
 
-fn main() -> std::io::Result<()> {
+fn main() -> Result<(), Box<dyn Error>> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let mut flag = |name: &str| {
         let before = args.len();
@@ -48,7 +48,11 @@ struct Point {
     seconds: f64,
 }
 
-fn measure<C: Workload>(k: u32, stream: bool, mut job: ProvingJob<C>) -> std::io::Result<()> {
+fn measure<C: Workload>(
+    k: u32,
+    stream: bool,
+    mut job: ProvingJob<C>,
+) -> Result<(), Box<dyn Error>> {
     let threads = std::thread::available_parallelism()?.get();
     let dir = std::env::temp_dir().join(format!("reprove-cost-{}", std::process::id()));
     fs::create_dir(&dir)?;
@@ -120,5 +124,6 @@ fn measure<C: Workload>(k: u32, stream: bool, mut job: ProvingJob<C>) -> std::io
             ms / plain * 100.0,
         );
     }
-    fs::remove_dir_all(&dir)
+    fs::remove_dir_all(&dir)?;
+    Ok(())
 }
