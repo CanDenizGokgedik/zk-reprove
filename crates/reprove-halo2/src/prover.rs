@@ -20,7 +20,7 @@
 //! # }
 //! ```
 
-use crate::resume::{part_path, ResumableMsm, Saved};
+use crate::resume::{part_path, with_checkpoint, Files, Saved};
 use blake2b_simd::{Params as Blake2b, State};
 use halo2_middleware::zal::{
     impls::{H2cEngine, PlonkEngineConfig},
@@ -146,7 +146,8 @@ impl<'a, C: Circuit<Fr>> Job<'a, C> {
     }
 
     /// Proves while keeping a checkpoint at `path`, continuing from it if it is usable.
-    /// `on_save` runs each time more progress is on disk.
+    /// `on_save` runs each time more progress is on disk, on the thread that writes it. The prover
+    /// does not wait for the disk, except at the end.
     pub fn prove_resumable(
         &self,
         path: &Path,
@@ -158,18 +159,17 @@ impl<'a, C: Circuit<Fr>> Job<'a, C> {
             mac: source.subkey("checkpoint-mac"),
         };
         let (checkpoint, rejection) = Checkpoint::open(path, keys).map_err(Error::Checkpoint)?;
-        let engine = ResumableMsm::new(
-            H2cEngine::new(),
-            checkpoint,
-            self.quotient_prefix(path),
-            source.subkey("quotient-cache"),
-            source.subkey("commitment-tag"),
-            on_save,
-        );
-        let proof = self.prove_with(source.sequential_rng(), &engine)?;
-        let stats = engine.into_stats();
+        let files = Files {
+            quotient_path: self.quotient_prefix(path),
+            quotient_key: source.subkey("quotient-cache"),
+            tag_key: source.subkey("commitment-tag"),
+        };
+        let (proof, stats) =
+            with_checkpoint(H2cEngine::new(), checkpoint, files, on_save, |engine| {
+                self.prove_with(source.sequential_rng(), engine)
+            });
         Ok(Resumed {
-            proof,
+            proof: proof?,
             rejection,
             reused: stats.reused,
             computed: stats.computed,

@@ -5,13 +5,21 @@
 Bellek içi KZG prover'ı commitment'ları MSM motoru (`MsmAccel`) üzerinden, sırayla hesaplar. Maskeler konum
 indeksli olduğu için n'inci çağrının girdisi aynı işin her çalışmasında aynıdır. `ResumableMsm` bu motoru sarar:
 
-1. Her commitment'ı hesapladıktan sonra checkpoint'e ekler ve dosyayı atomik olarak yeniler.
+1. Her commitment'ı hesapladıktan sonra checkpoint'e ekler. Dosyayı ayrı bir thread atomik olarak yeniler; prover diski
+   beklemez.
 2. Devam ederken prover baştan çalışır; witness, maskeler, polinomlar ve transcript yeniden türetilir.
 3. n'inci çağrıda polinomun etiketi (anahtarlı hash) yeniden hesaplanır. Kayıttakiyle aynıysa MSM atlanır.
    Değilse o kayıt ve sonrası atılır, commitment yeniden hesaplanır.
 
 Commitment'lar için halo2 prover'ında değişiklik yapılmadı. Transcript kaydına da gerek kalmadı: commitment'lar aynı olduğu
 için transcript kendiliğinden aynı çıkar.
+
+### Yazım ayrı thread'de
+
+Kayıtlar sırayla tek bir thread'de yazılır. Kuyrukta en çok bir kayıt bekler; doluysa prover durur. Ani bir kesinti en çok
+o sırada yazılan, kuyrukta bekleyen ve kuyruğa girmeyi bekleyen kayıtları kaybettirir; diskteki checkpoint her zaman
+daha eski ama geçerli bir önektir. `prove_resumable` ancak her şey diske yazılınca döner. Bekleyen bir quotient
+parçası `32 n` byte tutar.
 
 ### Streaming SRS
 
@@ -114,6 +122,16 @@ Bu ölçümden sonra etiket hesabı çekirdeklere dağıtıldı (4096 katsayıl�
 etiketin hesabı 13,8 ms'den 2,6 ms'ye, en sondaki kesintiden devam 1090 ms'den 995 ms'ye indi (dönüşümlü koşuların en
 iyisi). Tablodaki süreler yenilenmedi. Eski biçimdeki checkpoint'ler reddedilir ve iş baştan başlar.
 
+Sonra dosya yazımı ayrı bir thread'e alındı. Ek yük, iki sürümün dönüşümlü koşularında:
+
+| | k = 14 | k = 16 | k = 18 |
+|---|---|---|---|
+| Prover diski beklerken | +%20-22 | +%0-9 | +%2-7 |
+| Ayrı thread'de | +%4-5 | +%1-2 | ortanca +%2 |
+
+k = 18'de yeni sürümün yedi koşusu -%5 ile +%12 arasında dağıldı (beşi +%0,6 ile +%2,3 arasında). Diğer sütunlarda sürüm başına iki
+(k = 16) veya üç koşu var.
+
 ### Yapay test devresi
 
 Bütün argümanları (lookup, shuffle, iki faz) içeren devre. 15 commitment, 4 quotient parçası. Yalnızca k = 18
@@ -151,7 +169,7 @@ daha pahalı olduğu için hepsini atlamak da daha çok kazandırıyor.
   yaklaşık altıda biri yetiyor. Quotient'in ortasında kazanç genel olarak artıyor ama ölçüm gürültüsüne yakın.
 - **Quotient'ten önceki kazanç sınırlı.** Atlanan yalnızca MSM'ler; FFT'ler ve çarpım polinomları tekrarlanıyor.
   k = 14'te bu kesintide devam etmek baştan başlamaktan hızlı değil (%103-105).
-- **Ek yük k = 16 ve 18'de %5-8.** Küçük işlerde payı daha büyük (k = 14'te %30).
+- **Ek yük artık küçük:** k = 14'te %4-5, k = 16 ve 18'de yaklaşık %2. Tablolardaki ek yükler eski sürüme ait.
 
 ### Parçalı hesabın proof süresine etkisi
 

@@ -10,6 +10,9 @@
 //! part is a function of the job, its number and the polynomials committed before it; the file
 //! is bound to all three, so a value from any other state does not open.
 //!
+//! Files are written by a thread of their own, one after another, so that the prover does not
+//! wait for the disk. An interruption loses what is still queued, at most a few saves.
+//!
 //! With the SRS streamed from disk the engine does not compute the MSMs, but it is still asked
 //! for each commitment. The scalars are the same, so a checkpoint fits both modes.
 
@@ -21,11 +24,16 @@ use halo2curves::{
     CurveAffine,
 };
 use rayon::prelude::*;
-use reprove_checkpoint::{Checkpoint, Entry, Sealed, Unsealed};
+use reprove_checkpoint::{Checkpoint, Entry, Prepared, Sealed, Unsealed};
 use std::{
     io,
+    panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        mpsc::{sync_channel, Receiver, SyncSender},
+        Mutex,
+    },
+    thread,
 };
 use zeroize::Zeroizing;
 
@@ -56,81 +64,146 @@ pub struct Stats {
     pub cache_error: Option<io::Error>,
 }
 
-struct State<F> {
+/// Saves waiting for the disk. More would cost memory: a quotient part takes `32 n` bytes.
+const QUEUE: usize = 1;
+
+enum Save {
+    Commitments(usize, Prepared),
+    QuotientPart {
+        part: usize,
+        file: Sealed,
+        context: [u8; 32],
+        values: Zeroizing<Vec<u8>>,
+    },
+}
+
+/// First failures to write a checkpoint and a quotient part.
+type SaveErrors = (Option<io::Error>, Option<io::Error>);
+
+/// Runs on its own thread until the prover is done.
+fn write_saves(saves: Receiver<Save>, mut on_save: impl FnMut(Saved)) -> SaveErrors {
+    let (mut save_error, mut cache_error) = (None, None);
+    for save in saves {
+        let (result, saved, error) = match save {
+            // Nothing after a failed save: the disk may be full, or the path wrong.
+            Save::Commitments(..) if save_error.is_some() => continue,
+            Save::Commitments(n, file) => (file.write(), Saved::Commitments(n), &mut save_error),
+            Save::QuotientPart {
+                part,
+                file,
+                context,
+                values,
+            } => (
+                file.store(&context, &values),
+                Saved::QuotientPart(part),
+                &mut cache_error,
+            ),
+        };
+        match result {
+            Ok(()) => on_save(saved),
+            Err(e) => {
+                error.get_or_insert(e);
+            }
+        }
+    }
+    (save_error, cache_error)
+}
+
+struct State {
     checkpoint: Checkpoint,
     calls: usize,
     /// Running hash of the tags of all commitments so far.
     history: blake2b_simd::State,
     stats: Stats,
-    on_save: F,
 }
 
 /// Wraps an MSM engine with a checkpoint.
-pub struct ResumableMsm<M, F> {
+pub struct ResumableMsm<M> {
     inner: M,
-    tag_key: [u8; 32],
-    quotient_path: PathBuf,
-    quotient_key: [u8; 32],
-    state: Mutex<State<F>>,
+    saves: SyncSender<Save>,
+    files: Files,
+    state: Mutex<State>,
 }
 
-impl<M, F: FnMut(Saved)> ResumableMsm<M, F> {
-    pub fn new(
-        inner: M,
-        checkpoint: Checkpoint,
-        quotient_path: PathBuf,
-        quotient_key: [u8; 32],
-        tag_key: [u8; 32],
-        on_save: F,
-    ) -> Self {
-        Self {
+/// Where a job keeps its quotient parts, and the keys that protect its files.
+pub struct Files {
+    pub quotient_path: PathBuf,
+    pub quotient_key: [u8; 32],
+    pub tag_key: [u8; 32],
+}
+
+/// Runs `prove` with an engine that continues from `checkpoint` and extends it. Returns once
+/// everything is on disk. `on_save` runs on the writing thread; if it panics, so does this.
+pub fn with_checkpoint<M, R>(
+    inner: M,
+    checkpoint: Checkpoint,
+    files: Files,
+    on_save: impl FnMut(Saved) + Send,
+    prove: impl FnOnce(&ResumableMsm<M>) -> R,
+) -> (R, Stats) {
+    thread::scope(|scope| {
+        let (saves, queue) = sync_channel(QUEUE);
+        let writer = scope.spawn(move || write_saves(queue, on_save));
+        let engine = ResumableMsm {
             inner,
-            tag_key,
-            quotient_path,
-            quotient_key,
+            saves,
+            files,
             state: Mutex::new(State {
                 checkpoint,
                 calls: 0,
                 history: Blake2b::new().hash_length(32).to_state(),
                 stats: Stats::default(),
-                on_save,
             }),
-        }
-    }
-
-    pub fn into_stats(self) -> Stats {
-        self.state.into_inner().unwrap().stats
-    }
-
-    /// Keyed, because an unblinded polynomial could otherwise be guessed from its hash.
-    ///
-    /// Blocks are hashed in parallel, then their hashes. The block size is part of the tag, so it
-    /// must not depend on the number of threads. Changing anything here needs a new
-    /// [`reprove_checkpoint::FORMAT_VERSION`]: an old tag would look like a reused mask.
-    fn tag<S: PrimeField>(&self, call: usize, coeffs: &[S]) -> [u8; 32] {
-        let key = &self.tag_key;
-        let hasher = |personal: &[u8; 16]| {
-            let mut params = Blake2b::new();
-            params.hash_length(32).key(key).personal(personal);
-            params
         };
-        let blocks: Vec<_> = coeffs
-            .par_chunks(TAG_BLOCK)
-            .map(|block| {
-                let mut hash = hasher(b"ReProve-tag-leaf").to_state();
-                for c in block {
-                    hash.update(c.to_repr().as_ref());
-                }
-                hash.finalize()
-            })
-            .collect();
-        let mut hash = hasher(b"ReProve-tag-root").to_state();
-        hash.update(&(call as u64).to_le_bytes());
-        hash.update(&(coeffs.len() as u64).to_le_bytes());
-        for block in &blocks {
-            hash.update(block.as_bytes());
+        let result = catch_unwind(AssertUnwindSafe(|| prove(&engine)));
+        let ResumableMsm { saves, state, .. } = engine;
+        drop(saves);
+        // The writer's panic comes first: it may be what stopped the prover.
+        let (save_error, cache_error) = writer.join().unwrap_or_else(|e| resume_unwind(e));
+        let result = result.unwrap_or_else(|e| resume_unwind(e));
+        let mut stats = state.into_inner().unwrap().stats;
+        stats.save_error = save_error;
+        stats.cache_error = cache_error;
+        (result, stats)
+    })
+}
+
+/// Keyed, because an unblinded polynomial could otherwise be guessed from its hash.
+///
+/// Blocks are hashed in parallel, then their hashes. The block size is part of the tag, so it
+/// must not depend on the number of threads. Changing anything here needs a new
+/// [`reprove_checkpoint::FORMAT_VERSION`]: an old tag would look like a reused mask.
+fn tag<S: PrimeField>(key: &[u8; 32], call: usize, coeffs: &[S]) -> [u8; 32] {
+    let hasher = |personal: &[u8; 16]| {
+        let mut params = Blake2b::new();
+        params.hash_length(32).key(key).personal(personal);
+        params
+    };
+    let blocks: Vec<_> = coeffs
+        .par_chunks(TAG_BLOCK)
+        .map(|block| {
+            let mut hash = hasher(b"ReProve-tag-leaf").to_state();
+            for c in block {
+                hash.update(c.to_repr().as_ref());
+            }
+            hash.finalize()
+        })
+        .collect();
+    let mut hash = hasher(b"ReProve-tag-root").to_state();
+    hash.update(&(call as u64).to_le_bytes());
+    hash.update(&(coeffs.len() as u64).to_le_bytes());
+    for block in &blocks {
+        hash.update(block.as_bytes());
+    }
+    hash.finalize().as_bytes().try_into().expect("32-byte tag")
+}
+
+impl<M> ResumableMsm<M> {
+    fn save(&self, save: Save) {
+        if self.saves.send(save).is_err() {
+            // The writer panicked. `with_checkpoint` passes that panic on.
+            resume_unwind(Box::new("the checkpoint writer stopped"));
         }
-        hash.finalize().as_bytes().try_into().expect("32-byte tag")
     }
 
     /// The next commitment of the job: from the checkpoint if it has it, else computed and saved.
@@ -144,7 +217,7 @@ impl<M, F: FnMut(Saved)> ResumableMsm<M, F> {
             state.calls += 1;
             state.calls - 1
         };
-        let tag = self.tag(call, coeffs);
+        let tag = tag(&self.files.tag_key, call, coeffs);
         {
             let mut state = self.state.lock().unwrap();
             state.history.update(&tag);
@@ -170,27 +243,24 @@ impl<M, F: FnMut(Saved)> ResumableMsm<M, F> {
 
         let result = compute();
 
-        let mut state = self.state.lock().unwrap();
-        state.stats.computed += 1;
-        if state.checkpoint.entries().len() == call && state.stats.save_error.is_none() {
+        let checkpoint = {
+            let mut state = self.state.lock().unwrap();
+            state.stats.computed += 1;
             state.checkpoint.push(Entry {
                 tag,
                 commitment: result.to_affine().to_bytes().as_ref().to_vec(),
             });
-            match state.checkpoint.save() {
-                Ok(()) => (state.on_save)(Saved::Commitments(call + 1)),
-                Err(e) => state.stats.save_error = Some(e),
-            }
-        }
+            state.checkpoint.prepare()
+        };
+        self.save(Save::Commitments(call + 1, checkpoint));
         result
     }
 }
 
-impl<C, M, F> MsmAccel<C> for &ResumableMsm<M, F>
+impl<C, M> MsmAccel<C> for &ResumableMsm<M>
 where
     C: CurveAffine + GroupEncoding,
     M: MsmAccel<C>,
-    F: FnMut(Saved),
 {
     fn msm(&self, coeffs: &[C::Scalar], base: &[C]) -> C::Curve {
         self.next_commitment::<C>(coeffs, || self.inner.msm(coeffs, base))
@@ -204,7 +274,10 @@ where
         let mut context = self.state.lock().unwrap().history.clone();
         context.update(&(part as u64).to_le_bytes());
         let context = context.finalize().as_bytes().try_into().expect("32 bytes");
-        let file = Sealed::new(&part_path(&self.quotient_path, part), self.quotient_key);
+        let file = Sealed::new(
+            &part_path(&self.files.quotient_path, part),
+            self.files.quotient_key,
+        );
 
         if let Unsealed::Value(bytes) = file.load(&context) {
             if let Some(values) = decode(&bytes) {
@@ -213,15 +286,13 @@ where
             }
         }
         let values = compute();
-        let stored = file.store(&context, &encode(&values));
-        let mut state = self.state.lock().unwrap();
-        state.stats.quotient_computed += 1;
-        match stored {
-            Ok(()) => (state.on_save)(Saved::QuotientPart(part)),
-            Err(e) => {
-                state.stats.cache_error.get_or_insert(e);
-            }
-        }
+        self.state.lock().unwrap().stats.quotient_computed += 1;
+        self.save(Save::QuotientPart {
+            part,
+            file,
+            context,
+            values: encode(&values),
+        });
         values
     }
 
@@ -295,25 +366,26 @@ mod tests {
     use reprove_checkpoint::Keys;
     use std::fs;
 
-    /// Tags are stored, so they must not change with the thread count or by accident. Computed
-    /// separately with Python's hashlib.
-    #[test]
-    fn tags_are_stable() {
-        let dir = tempfile::tempdir().unwrap();
+    /// Runs `prove` with a checkpoint in `dir`.
+    fn run_in<R>(dir: &Path, prove: impl FnOnce(&ResumableMsm<H2cEngine>) -> R) -> (R, Stats) {
         let keys = Keys {
             job_id: [1; 32],
             mac: [2; 32],
         };
-        let (checkpoint, _) = Checkpoint::open(&dir.path().join("job.ckpt"), keys).unwrap();
-        let parts = dir.path().join("part");
-        let engine = ResumableMsm::new(
-            H2cEngine::new(),
-            checkpoint,
-            parts,
-            [4; 32],
-            [3; 32],
-            |_| {},
-        );
+        let (checkpoint, rejection) = Checkpoint::open(&dir.join("job.ckpt"), keys).unwrap();
+        assert!(rejection.is_none());
+        let files = Files {
+            quotient_path: dir.join("part"),
+            quotient_key: [4; 32],
+            tag_key: [3; 32],
+        };
+        with_checkpoint(H2cEngine::new(), checkpoint, files, |_| {}, prove)
+    }
+
+    /// Tags are stored, so they must not change with the thread count or by accident. Computed
+    /// separately with Python's hashlib.
+    #[test]
+    fn tags_are_stable() {
         let coeffs: Vec<_> = (0..2 * TAG_BLOCK as u64 + 5).map(Fr::from).collect();
         for threads in [1, 3, 8] {
             let pool = rayon::ThreadPoolBuilder::new()
@@ -321,7 +393,7 @@ mod tests {
                 .build()
                 .unwrap();
             let tag: String = pool
-                .install(|| engine.tag(7, &coeffs))
+                .install(|| tag(&[3; 32], 7, &coeffs))
                 .iter()
                 .map(|b| format!("{b:02x}"))
                 .collect();
@@ -336,27 +408,12 @@ mod tests {
     #[test]
     fn commitment_with_a_wrong_tag_is_recomputed() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("job.ckpt");
         let run = |scalars: [u64; 3]| {
-            let keys = Keys {
-                job_id: [1; 32],
-                mac: [2; 32],
-            };
-            let (checkpoint, rejection) = Checkpoint::open(&path, keys).unwrap();
-            assert!(rejection.is_none());
-            let parts = dir.path().join("part");
-            let engine = ResumableMsm::new(
-                H2cEngine::new(),
-                checkpoint,
-                parts,
-                [4; 32],
-                [3; 32],
-                |_| {},
-            );
             let base = [G1Affine::generator()];
-            let points = scalars.map(|s| (&engine).msm(&[Fr::from(s)], &base));
+            let (points, stats) = run_in(dir.path(), |engine| {
+                scalars.map(|s| engine.msm(&[Fr::from(s)], &base))
+            });
             assert_eq!(points, scalars.map(|s| G1::generator() * Fr::from(s)));
-            let stats = engine.into_stats();
             (stats.reused, stats.diverged)
         };
         assert_eq!(run([5, 6, 7]), (0, false));
@@ -371,25 +428,13 @@ mod tests {
     fn quotient_is_bound_to_the_commitments_before_it() {
         let dir = tempfile::tempdir().unwrap();
         let run = |scalar: u64, part: usize, value: u64| {
-            let keys = Keys {
-                job_id: [1; 32],
-                mac: [2; 32],
-            };
-            let (checkpoint, _) = Checkpoint::open(&dir.path().join("job.ckpt"), keys).unwrap();
-            let parts = dir.path().join("part");
-            let engine = ResumableMsm::new(
-                H2cEngine::new(),
-                checkpoint,
-                parts,
-                [4; 32],
-                [3; 32],
-                |_| {},
-            );
-            (&engine).msm(&[Fr::from(scalar)], &[G1Affine::generator()]);
-            let compute = &mut || vec![Fr::from(value), -Fr::from(value)];
-            let got = MsmAccel::<G1Affine>::cached(&&engine, part, compute);
+            let (got, stats) = run_in(dir.path(), |engine| {
+                engine.msm(&[Fr::from(scalar)], &[G1Affine::generator()]);
+                let compute = &mut || vec![Fr::from(value), -Fr::from(value)];
+                MsmAccel::<G1Affine>::cached(&engine, part, compute)
+            });
             assert_eq!(got[1], -got[0]);
-            (got[0], engine.into_stats().quotient_reused)
+            (got[0], stats.quotient_reused)
         };
         assert_eq!(run(5, 0, 100), (Fr::from(100), 0));
         assert_eq!(run(5, 0, 200), (Fr::from(100), 1));

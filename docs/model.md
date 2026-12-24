@@ -4,7 +4,8 @@
 aşağıdaki küçük boyutlarda bütün sıralamaları dener.
 
 - Aynı yolda birden çok süreç çalışabilir; işleri aynı ya da farklı olabilir.
-- Süreç herhangi iki adım arasında öldürülebilir.
+- Dosyaları ayrı bir thread yazar: prover, en çok iki kayıt beklerken ilerleyebilir.
+- Süreç herhangi iki adım arasında öldürülebilir; bekleyen kayıtlar kaybolur.
 - Diske erişen biri dosyayı bozabilir, silebilir, eski bir checkpoint'i geri koyabilir, quotient parçalarını
   değiştirebilir.
 
@@ -21,11 +22,11 @@ aşağıdaki küçük boyutlarda bütün sıralamaları dener.
 
 | Ayar | Kapsam | Beklenen | Farklı durum |
 |---|---|---|---|
-| Safety | 2 süreç, 2 iş, 2 kesinti, 2 müdahale | Geçer | 2.447.286 |
-| Liveness | 2 süreç, 2 iş, 1 kesinti, 1 müdahale | Geçer | 100.648 |
-| Progress | 1 süreç, 3 kesinti | Geçer | 104 |
+| Safety | 2 süreç, 2 iş, 2 kesinti, 2 müdahale | Geçer | 6.531.672 |
+| Liveness | 2 süreç, 2 iş, 1 kesinti, 1 müdahale | Geçer | 244.930 |
+| Progress | 1 süreç, 3 kesinti | Geçer | 128 |
 | NoAtomicSave | Dosya yerinde yazılırsa | **Hata:** kesinti kayıtlı ilerlemeyi siler | |
-| NoJobCheck | İş kimliği denetlenmezse | Geçer: etiketler tek başına yeter | 5.788 |
+| NoJobCheck | İş kimliği denetlenmezse | Geçer: etiketler tek başına yeter | 13.134 |
 | NoChecks | İş kimliği ve etiket denetlenmezse | **Hata:** başka işin commitment'ı proof'a girer | |
 
 Hepsi beklendiği gibi çıktı. Hata vermesi gereken iki ayar, modelin bu sorunları yakalayabildiğini gösterir.

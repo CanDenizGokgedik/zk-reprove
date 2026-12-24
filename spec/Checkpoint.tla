@@ -16,6 +16,7 @@ CONSTANTS
     Commitments,     \* number of commitments in a proof
     Before,          \* how many of them precede the quotient
     Parts,           \* number of quotient parts
+    Queue,           \* saves that can wait for the disk
     MaxCrashes, MaxTampers,
     \* Protections, switched off to show what each one is for.
     AtomicSave, CheckJob, CheckTag
@@ -29,9 +30,10 @@ VARIABLES
     pc, job,
     mem,        \* the process's copy of the entries
     used,       \* the values that went into the proof so far, in order
+    queue,      \* saves the process has not written yet, oldest first
     crashes, tampers
 
-vars == <<file, parts, written, pc, job, mem, used, crashes, tampers>>
+vars == <<file, parts, written, pc, job, mem, used, queue, crashes, tampers>>
 
 None == [kind |-> "none"]
 Garbage == [kind |-> "garbage"]
@@ -58,11 +60,16 @@ Init ==
     /\ job \in [Procs -> Jobs]
     /\ mem = [p \in Procs |-> <<>>]
     /\ used = [p \in Procs |-> <<>>]
+    /\ queue = [p \in Procs |-> <<>>]
     /\ crashes = 0
     /\ tampers = 0
 
 -----------------------------------------------------------------------------
 Go(p, to) == pc' = [pc EXCEPT ![p] = to]
+
+\* A save is a whole checkpoint, or the number of a quotient part.
+Enqueue(p, save) == queue' = [queue EXCEPT ![p] = Append(@, save)]
+HasRoom(p) == Len(queue[p]) < Queue
 
 Usable(p) == file.kind = "ckpt" /\ (CheckJob => file.job = job[p])
 
@@ -73,14 +80,15 @@ Open(p) ==
     /\ LET ok == Usable(p)
        IN  /\ mem' = [mem EXCEPT ![p] = IF ok THEN file.entries ELSE <<>>]
            /\ Go(p, IF ok \/ file = None THEN "run" ELSE "reject")
-    /\ UNCHANGED <<file, parts, written, job, used, crashes, tampers>>
+    /\ UNCHANGED <<file, parts, written, job, used, queue, crashes, tampers>>
 
 (* Checkpoint::set_aside. If the moved file turns out usable, it is saved back. *)
 Reject(p) ==
     /\ pc[p] = "reject"
     /\ file' = None
     /\ mem' = [mem EXCEPT ![p] = IF Usable(p) THEN file.entries ELSE <<>>]
-    /\ Go(p, IF Usable(p) THEN "save" ELSE "run")
+    /\ IF Usable(p) THEN Enqueue(p, Ckpt(job[p], file.entries)) ELSE UNCHANGED queue
+    /\ Go(p, "run")
     /\ UNCHANGED <<parts, written, job, used, crashes, tampers>>
 
 Use(p, value) == used' = [used EXCEPT ![p] = Append(@, value)]
@@ -94,28 +102,35 @@ Commit(p) ==
         /\ ~IsPart(s)
         /\ IF i <= Len(mem[p]) /\ (CheckTag => mem[p][i].tag = <<job[p], i>>)
            THEN /\ Use(p, mem[p][i].value)
-                /\ UNCHANGED <<mem, pc>>
-           ELSE /\ mem' = [mem EXCEPT ![p] =
-                              Append(SubSeq(@, 1, i - 1), Entry(job[p], i))]
-                /\ Use(p, Value(job[p], i))
-                /\ Go(p, "save")
-        /\ UNCHANGED <<file, parts, written, job, crashes, tampers>>
+                /\ UNCHANGED <<mem, queue>>
+           ELSE LET entries == Append(SubSeq(mem[p], 1, i - 1), Entry(job[p], i))
+                IN  /\ HasRoom(p)
+                    /\ mem' = [mem EXCEPT ![p] = entries]
+                    /\ Use(p, Value(job[p], i))
+                    /\ Enqueue(p, Ckpt(job[p], entries))
+        /\ UNCHANGED <<file, parts, written, pc, job, crashes, tampers>>
 
-(* Checkpoint::save: write a temporary file, then rename it. Without AtomicSave *)
-(* the file is overwritten in place, so it is incomplete for a while.          *)
-Overwrite(p) ==
-    /\ ~AtomicSave
-    /\ pc[p] = "save"
-    /\ file' = Garbage
-    /\ Go(p, "saving")
-    /\ UNCHANGED <<parts, written, job, mem, used, crashes, tampers>>
-
-Save(p) ==
-    /\ pc[p] = IF AtomicSave THEN "save" ELSE "saving"
-    /\ file' = Ckpt(job[p], mem[p])
-    /\ written' = written \cup {file'}
-    /\ Go(p, "run")
-    /\ UNCHANGED <<parts, job, mem, used, crashes, tampers>>
+(* write_saves, the writing thread. It writes a temporary file and renames it.  *)
+(* Without AtomicSave the checkpoint is overwritten in place, so it is          *)
+(* incomplete for a while.                                                      *)
+Write(p) ==
+    /\ queue[p] /= <<>>
+    /\ LET save == Head(queue[p])
+           done == queue' = [queue EXCEPT ![p] = Tail(@)]
+       IN  CASE save.kind = "part" ->
+                  /\ done
+                  /\ parts' = [parts EXCEPT ![job[p]][save.n] = PartValueFile(job[p], save.n)]
+                  /\ UNCHANGED <<file, written>>
+             [] save.kind = "ckpt" /\ ~AtomicSave ->
+                  /\ file' = Garbage
+                  /\ queue' = [queue EXCEPT ![p][1] = [kind |-> "half", ckpt |-> save]]
+                  /\ UNCHANGED <<parts, written>>
+             [] OTHER ->
+                  /\ done
+                  /\ file' = IF save.kind = "half" THEN save.ckpt ELSE save
+                  /\ written' = written \cup {file'}
+                  /\ UNCHANGED parts
+    /\ UNCHANGED <<pc, job, mem, used, crashes, tampers>>
 
 (* ResumableMsm::cached. A part opens only under its own job and number.       *)
 Part(p) ==
@@ -127,18 +142,21 @@ Part(p) ==
         /\ IsPart(s)
         /\ IF f = PartValueFile(job[p], n)
            THEN /\ Use(p, f.value)
-                /\ UNCHANGED parts
-           ELSE /\ Use(p, PartValue(job[p], n))
-                /\ parts' = [parts EXCEPT ![job[p]][n] = PartValueFile(job[p], n)]
-        /\ UNCHANGED <<file, written, pc, job, mem, crashes, tampers>>
+                /\ UNCHANGED queue
+           ELSE /\ HasRoom(p)
+                /\ Use(p, PartValue(job[p], n))
+                /\ Enqueue(p, [kind |-> "part", n |-> n])
+        /\ UNCHANGED <<file, parts, written, pc, job, mem, crashes, tampers>>
 
+(* The proof is handed over once everything is on disk.                        *)
 Finish(p) ==
     /\ pc[p] = "run"
     /\ Len(used[p]) = Steps
+    /\ queue[p] = <<>>
     /\ Go(p, "done")
-    /\ UNCHANGED <<file, parts, written, job, mem, used, crashes, tampers>>
+    /\ UNCHANGED <<file, parts, written, job, mem, used, queue, crashes, tampers>>
 
-Run(p) == Open(p) \/ Reject(p) \/ Commit(p) \/ Overwrite(p) \/ Save(p) \/ Part(p) \/ Finish(p)
+Run(p) == Open(p) \/ Reject(p) \/ Commit(p) \/ Part(p) \/ Write(p) \/ Finish(p)
 
 Crash(p) ==
     /\ pc[p] \notin {"idle", "done"}
@@ -147,6 +165,7 @@ Crash(p) ==
     /\ Go(p, "idle")
     /\ mem' = [mem EXCEPT ![p] = <<>>]
     /\ used' = [used EXCEPT ![p] = <<>>]
+    /\ queue' = [queue EXCEPT ![p] = <<>>]
     /\ UNCHANGED <<file, parts, written, job, tampers>>
 
 Tamper ==
@@ -157,7 +176,7 @@ Tamper ==
        \/ \E j, k \in Jobs, n, m \in 1..Parts :
              /\ parts' \in {[parts EXCEPT ![j][n] = f] : f \in {None, Garbage, parts[k][m]}}
              /\ UNCHANGED file
-    /\ UNCHANGED <<written, pc, job, mem, used, crashes>>
+    /\ UNCHANGED <<written, pc, job, mem, used, queue, crashes>>
 
 Done == (\A p \in Procs : pc[p] = "done") /\ UNCHANGED vars
 
