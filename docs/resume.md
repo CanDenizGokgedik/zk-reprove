@@ -70,7 +70,8 @@ zaten proof'un parçası. `job_id`, MAC anahtarı ve etiket anahtarı iş anahta
 girdi, witness ya da şema sürümü farklıysa checkpoint reddedilir.
 
 Reddedilen dosya silinmez, `<ad>.rejected.<benzersiz>` olarak kenara alınır ve iş baştan başlar. Checkpoint yazılamazsa proof
-yine tamamlanır, hata `save_error` ile bildirilir.
+yine tamamlanır, ilk hata `save_error` ile bildirilir. Sonraki kayıtlar yine denenir; her biri o ana kadarki bütün
+commitment'ları içerdiği için kısa süren bir disk hatası ilerleme kaybettirmez.
 
 **Tasarım dokümanından farklar:** HMAC-SHA256 yerine anahtarlı BLAKE2b; aşama sınırı yerine her commitment'tan sonra
 kayıt.

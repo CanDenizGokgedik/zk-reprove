@@ -30,7 +30,7 @@ use std::{
     panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     path::{Path, PathBuf},
     sync::{
-        mpsc::{sync_channel, Receiver, SyncSender},
+        mpsc::{sync_channel, SyncSender},
         Mutex,
     },
     thread,
@@ -53,7 +53,7 @@ pub enum Saved {
 pub struct Stats {
     pub reused: usize,
     pub computed: usize,
-    /// First failed save. Saving stops there; proving goes on.
+    /// First failed save. Every later one is still tried, and holds all commitments so far.
     pub save_error: Option<io::Error>,
     /// Quotient parts read from disk, and computed in this run.
     pub quotient_reused: usize,
@@ -86,12 +86,13 @@ enum Save {
 type SaveErrors = (Option<io::Error>, Option<io::Error>);
 
 /// Runs on its own thread until the prover is done.
-fn write_saves(saves: Receiver<Save>, mut on_save: impl FnMut(Saved)) -> SaveErrors {
+fn write_saves(
+    saves: impl IntoIterator<Item = Save>,
+    mut on_save: impl FnMut(Saved),
+) -> SaveErrors {
     let (mut save_error, mut cache_error) = (None, None);
     for save in saves {
         let (result, saved, error) = match save {
-            // Nothing after a failed save: the disk may be full, or the path wrong.
-            Save::Commitments(..) if save_error.is_some() => continue,
             Save::Commitments(n, file) => (file.write(), Saved::Commitments(n), &mut save_error),
             Save::QuotientPart {
                 part,
@@ -406,6 +407,36 @@ mod tests {
                 "ca3c38165161d804f88cf870bbeadcb2ddc93d86a35f94a9a8c72765d3a8c63d"
             );
         }
+    }
+
+    /// A disk that is full for a while costs only the saves it refused.
+    #[test]
+    fn saving_goes_on_after_a_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        // Saving fails while this directory is missing.
+        let parent = dir.path().join("later");
+        let path = parent.join("job.ckpt");
+        let keys = || Keys {
+            job_id: [1; 32],
+            mac: [2; 32],
+        };
+        let (mut checkpoint, _) = Checkpoint::open(&path, keys()).unwrap();
+        let saves = (1..=3).map(|n| {
+            if n == 2 {
+                fs::create_dir(&parent).unwrap();
+            }
+            checkpoint.push(Entry {
+                tag: [n as u8; 32],
+                commitment: vec![n as u8],
+            });
+            Save::Commitments(n, checkpoint.prepare())
+        });
+        let mut saved = Vec::new();
+        let (save_error, cache_error) = write_saves(saves, |s| saved.push(s));
+        assert!(save_error.is_some() && cache_error.is_none());
+        assert_eq!(saved, [Saved::Commitments(2), Saved::Commitments(3)]);
+        let (checkpoint, _) = Checkpoint::open(&path, keys()).unwrap();
+        assert_eq!(checkpoint.entries().len(), 3);
     }
 
     /// An authentic file whose content no longer matches what the prover commits to.
