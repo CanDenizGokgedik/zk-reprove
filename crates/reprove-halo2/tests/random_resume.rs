@@ -117,7 +117,6 @@ fn run(scenario: u64, jobs: &[[Job; 2]; 2], references: &[Vec<u8>; 2]) {
                 let run = run.unwrap();
                 let context = || format!("scenario {scenario}:\n{}", log.join("\n"));
                 assert!(run.proof == references[which], "{}", context());
-                assert!(!run.diverged, "false alarm in {}", context());
                 assert!(run.save_error.is_none() && run.cache_error.is_none());
                 unfinished.remove(turn);
                 job.discard_checkpoint(&path).unwrap();

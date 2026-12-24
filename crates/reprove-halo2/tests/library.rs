@@ -41,7 +41,7 @@ fn own_circuit_resumes_from_every_save() {
             job.discard_checkpoint(&path).unwrap();
             fs::write(&path, save).unwrap();
             let run = job.prove_resumable(&path, |_| {}).unwrap();
-            assert!(run.proof == reference && !run.diverged, "save {i}");
+            assert!(run.proof == reference, "save {i}");
             assert!(run.reused > 0 && run.rejection.is_none(), "save {i}");
         }
         job.discard_checkpoint(&path).unwrap();
@@ -80,4 +80,33 @@ fn unusable_inputs_are_errors() {
         let job = Job::new(&params, &digest, &pk, &circuits, &instances, &secret, &seed);
         assert!(matches!(job.prove(), Err(Error::Proof(_))));
     }
+}
+
+/// Two provers assign different values, but give the same `witness`. The first proof may already
+/// be public, so no later run may finish, however often it is tried.
+#[test]
+fn job_that_computes_something_else_never_finishes() {
+    let (params, pk) = setup();
+    let digest = params_digest(&params);
+    let [a, b] = FACTORS.map(Fr::from);
+    // Swapped factors have the same product and sum.
+    let instances = [public_inputs([a, b])];
+    assert_eq!(instances, [public_inputs([b, a])]);
+    let (secret, seed) = (witness([a, b]), Seed::new([5; 32]));
+    let circuits = [[a, b], [b, a]].map(|factors| [Factors(Some(factors))]);
+    let [first, second] = [&circuits[0], &circuits[1]]
+        .map(|circuits| Job::new(&params, &digest, &pk, circuits, &instances, &secret, &seed));
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("job.ckpt");
+    let reference = first.prove_resumable(&path, |_| {}).unwrap().proof;
+    let checkpoint = fs::read(&path).unwrap();
+    for _ in 0..3 {
+        let error = second.prove_resumable(&path, |_| {}).err();
+        assert!(matches!(error, Some(Error::Diverged { commitment: 0 })));
+        assert!(fs::read(&path).unwrap() == checkpoint);
+    }
+    // The first prover is not disturbed.
+    let run = first.prove_resumable(&path, |_| {}).unwrap();
+    assert!(run.proof == reference && run.computed == 0);
 }

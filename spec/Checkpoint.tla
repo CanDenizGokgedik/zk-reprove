@@ -93,22 +93,26 @@ Reject(p) ==
 
 Use(p, value) == used' = [used EXCEPT ![p] = Append(@, value)]
 
-(* ResumableMsm::next_commitment *)
+(* ResumableMsm::next_commitment. A wrong tag stops the job for good. *)
 Commit(p) ==
     LET s == Len(used[p]) + 1
         i == CommitmentOf(s)
     IN  /\ pc[p] = "run"
         /\ s <= Steps
         /\ ~IsPart(s)
-        /\ IF i <= Len(mem[p]) /\ (CheckTag => mem[p][i].tag = <<job[p], i>>)
-           THEN /\ Use(p, mem[p][i].value)
-                /\ UNCHANGED <<mem, queue>>
-           ELSE LET entries == Append(SubSeq(mem[p], 1, i - 1), Entry(job[p], i))
+        /\ IF i > Len(mem[p])
+           THEN LET entries == Append(mem[p], Entry(job[p], i))
                 IN  /\ HasRoom(p)
                     /\ mem' = [mem EXCEPT ![p] = entries]
                     /\ Use(p, Value(job[p], i))
                     /\ Enqueue(p, Ckpt(job[p], entries))
-        /\ UNCHANGED <<file, parts, written, pc, job, crashes, tampers>>
+                    /\ UNCHANGED pc
+           ELSE IF CheckTag => mem[p][i].tag = <<job[p], i>>
+           THEN /\ Use(p, mem[p][i].value)
+                /\ UNCHANGED <<mem, queue, pc>>
+           ELSE /\ Go(p, "stopped")
+                /\ UNCHANGED <<mem, used, queue>>
+        /\ UNCHANGED <<file, parts, written, job, crashes, tampers>>
 
 (* write_saves, the writing thread. It writes a temporary file and renames it.  *)
 (* Without AtomicSave the checkpoint is overwritten in place, so it is          *)
@@ -159,7 +163,7 @@ Finish(p) ==
 Run(p) == Open(p) \/ Reject(p) \/ Commit(p) \/ Part(p) \/ Write(p) \/ Finish(p)
 
 Crash(p) ==
-    /\ pc[p] \notin {"idle", "done"}
+    /\ pc[p] \notin {"idle", "done", "stopped"}
     /\ crashes < MaxCrashes
     /\ crashes' = crashes + 1
     /\ Go(p, "idle")
@@ -178,7 +182,7 @@ Tamper ==
              /\ UNCHANGED file
     /\ UNCHANGED <<written, pc, job, mem, used, queue, crashes>>
 
-Done == (\A p \in Procs : pc[p] = "done") /\ UNCHANGED vars
+Done == (\A p \in Procs : pc[p] \in {"done", "stopped"} /\ queue[p] = <<>>) /\ UNCHANGED vars
 
 Next == Tamper \/ Done \/ \E p \in Procs : Run(p) \/ Crash(p)
 

@@ -26,7 +26,7 @@ aşağıdaki küçük boyutlarda bütün sıralamaları dener.
 | Liveness | 2 süreç, 2 iş, 1 kesinti, 1 müdahale | Geçer | 244.930 |
 | Progress | 1 süreç, 3 kesinti | Geçer | 128 |
 | NoAtomicSave | Dosya yerinde yazılırsa | **Hata:** kesinti kayıtlı ilerlemeyi siler | |
-| NoJobCheck | İş kimliği denetlenmezse | Geçer: etiketler tek başına yeter | 13.134 |
+| NoJobCheck | İş kimliği denetlenmezse | Geçer: etiketler tek başına yeter | 11.298 |
 | NoChecks | İş kimliği ve etiket denetlenmezse | **Hata:** başka işin commitment'ı proof'a girer | |
 
 Hepsi beklendiği gibi çıktı. Hata vermesi gereken iki ayar, modelin bu sorunları yakalayabildiğini gösterir.

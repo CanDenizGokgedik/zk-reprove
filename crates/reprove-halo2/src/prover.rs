@@ -13,14 +13,14 @@
 //! let job = Job::new(&params, &digest, &pk, &circuits, &instances, secret_input, &seed);
 //! // Killed at any point, the same call continues where it stopped.
 //! let run = job.prove_resumable("job.ckpt".as_ref(), |_| {})?;
-//! assert!(!run.diverged && job.verify(&run.proof));
+//! assert!(job.verify(&run.proof));
 //! reprove_checkpoint::write_file("job.proof".as_ref(), &run.proof)?;
 //! job.discard_checkpoint("job.ckpt".as_ref())?;
 //! # Ok(())
 //! # }
 //! ```
 
-use crate::resume::{part_path, with_checkpoint, Files, Saved};
+use crate::resume::{part_path, with_checkpoint, Diverged, Files, Saved};
 use blake2b_simd::{Params as Blake2b, State};
 use halo2_middleware::zal::{
     impls::{H2cEngine, PlonkEngineConfig},
@@ -70,6 +70,12 @@ pub enum Error {
     Proof(ProofError),
     /// An existing checkpoint could not be read or moved aside.
     Checkpoint(io::Error),
+    /// An earlier run of this very job committed to something else at this commitment. Finishing
+    /// would hide two different polynomials behind the same masks, and publishing both proofs
+    /// would leak the witness. The checkpoint is left alone, so that every later run stops too:
+    /// start over with a new seed. The usual cause is a `witness` that does not determine
+    /// everything the circuit assigns.
+    Diverged { commitment: usize },
     /// The SRS is streamed from disk, and a file could not be read or is not the one that
     /// `ParamsKZG::enable_streaming` wrote. The checkpoint stays good: restore the files and
     /// prove again.
@@ -81,6 +87,11 @@ impl fmt::Display for Error {
         match self {
             Self::Proof(e) => write!(f, "proving failed: {e}"),
             Self::Checkpoint(e) => write!(f, "the checkpoint cannot be used: {e}"),
+            Self::Diverged { commitment } => write!(
+                f,
+                "an earlier run of this job computed another commitment {commitment}: \
+                 use a new seed"
+            ),
             Self::Srs(e) => write!(f, "the SRS cannot be read: {e}"),
         }
     }
@@ -97,10 +108,6 @@ pub struct Resumed {
     pub reused: usize,
     /// Commitments computed in this run.
     pub computed: usize,
-    /// An earlier run of this very job committed to something else, so the same masks now hide
-    /// two different polynomials. Do not publish the proof: start over with a new seed. The usual
-    /// cause is a `witness` that does not determine everything the circuit assigns.
-    pub diverged: bool,
     /// First failure to write the checkpoint. The proof itself is unaffected.
     pub save_error: Option<io::Error>,
     /// Parts of the quotient read from their encrypted files, and computed in this run.
@@ -220,7 +227,6 @@ impl<'a, C: Circuit<Fr>> Job<'a, C> {
             rejection,
             reused: stats.reused,
             computed: stats.computed,
-            diverged: stats.diverged,
             save_error: stats.save_error,
             quotient_reused: stats.quotient_reused,
             quotient_computed: stats.quotient_computed,
@@ -297,11 +303,16 @@ impl<'a, C: Circuit<Fr>> Job<'a, C> {
         match result {
             Ok(Ok(())) => Ok(transcript.finalize()),
             Ok(Err(e)) => Err(Error::Proof(e)),
-            // How the streaming code reports an unusable file.
-            Err(panic) => match panic.downcast::<io::Error>() {
-                Ok(e) => Err(Error::Srs(*e)),
-                Err(panic) => resume_unwind(panic),
-            },
+            Err(panic) => Err(match panic.downcast::<Diverged>() {
+                Ok(d) => Error::Diverged {
+                    commitment: d.commitment,
+                },
+                // How the streaming code reports an unusable file.
+                Err(panic) => match panic.downcast::<io::Error>() {
+                    Ok(e) => Error::Srs(*e),
+                    Err(panic) => resume_unwind(panic),
+                },
+            }),
         }
     }
 }

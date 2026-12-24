@@ -150,7 +150,7 @@ fn damaged_srs_stops_the_job_and_spoils_nothing() {
 
         fs::write(&file, good).unwrap();
         let run = job.prove_resumable(4, &path, |_| {}).unwrap();
-        assert!(run.proof == reference && !run.diverged);
+        assert!(run.proof == reference);
         assert_eq!(run.reused, saves);
     }
 }

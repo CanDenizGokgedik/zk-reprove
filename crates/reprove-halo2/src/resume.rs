@@ -53,8 +53,6 @@ pub enum Saved {
 pub struct Stats {
     pub reused: usize,
     pub computed: usize,
-    /// See [`crate::prover::Resumed::diverged`].
-    pub diverged: bool,
     /// First failed save. Saving stops there; proving goes on.
     pub save_error: Option<io::Error>,
     /// Quotient parts read from disk, and computed in this run.
@@ -62,6 +60,13 @@ pub struct Stats {
     pub quotient_computed: usize,
     /// First failure to write a quotient part. Costs only time on a later resume.
     pub cache_error: Option<io::Error>,
+}
+
+/// Panic payload of the engine: this commitment's tag is not the one in the checkpoint. The MSM
+/// interface has no way to return an error.
+#[derive(Clone, Copy, Debug)]
+pub struct Diverged {
+    pub commitment: usize,
 }
 
 /// Saves waiting for the disk. More would cost memory: a quotient part takes `32 n` bytes.
@@ -222,21 +227,20 @@ impl<M> ResumableMsm<M> {
             let mut state = self.state.lock().unwrap();
             state.history.update(&tag);
             if let Some(entry) = state.checkpoint.entries().get(call) {
-                let same = entry.tag == tag;
-                if same {
-                    let mut repr = <C as GroupEncoding>::Repr::default();
-                    if repr.as_ref().len() == entry.commitment.len() {
-                        repr.as_mut().copy_from_slice(&entry.commitment);
-                        if let Some(point) =
-                            Option::<C>::from(<C as GroupEncoding>::from_bytes(&repr))
-                        {
-                            state.stats.reused += 1;
-                            return point.into();
-                        }
+                if entry.tag != tag {
+                    // Leave the file as it is: overwriting it would hide this from the next run.
+                    drop(state);
+                    resume_unwind(Box::new(Diverged { commitment: call }));
+                }
+                let mut repr = <C as GroupEncoding>::Repr::default();
+                if repr.as_ref().len() == entry.commitment.len() {
+                    repr.as_mut().copy_from_slice(&entry.commitment);
+                    if let Some(point) = Option::<C>::from(<C as GroupEncoding>::from_bytes(&repr))
+                    {
+                        state.stats.reused += 1;
+                        return point.into();
                     }
                 }
-                // Not what this run commits to: nothing from here on can be trusted.
-                state.stats.diverged |= !same;
                 state.checkpoint.truncate(call);
             }
         }
@@ -406,7 +410,7 @@ mod tests {
 
     /// An authentic file whose content no longer matches what the prover commits to.
     #[test]
-    fn commitment_with_a_wrong_tag_is_recomputed() {
+    fn commitment_with_a_wrong_tag_stops_the_prover() {
         let dir = tempfile::tempdir().unwrap();
         let run = |scalars: [u64; 3]| {
             let base = [G1Affine::generator()];
@@ -414,13 +418,16 @@ mod tests {
                 scalars.map(|s| engine.msm(&[Fr::from(s)], &base))
             });
             assert_eq!(points, scalars.map(|s| G1::generator() * Fr::from(s)));
-            (stats.reused, stats.diverged)
+            stats.reused
         };
-        assert_eq!(run([5, 6, 7]), (0, false));
-        assert_eq!(run([5, 6, 7]), (3, false));
-        // Everything after a mismatch is dropped, and the caller is told.
-        assert_eq!(run([5, 9, 7]), (1, true));
-        assert_eq!(run([5, 9, 7]), (3, false));
+        assert_eq!(run([5, 6, 7]), 0);
+        assert_eq!(run([5, 6, 7]), 3);
+        // Again and again, not only the first time.
+        for _ in 0..2 {
+            let panic = catch_unwind(AssertUnwindSafe(|| run([5, 9, 7]))).unwrap_err();
+            assert_eq!(panic.downcast::<Diverged>().unwrap().commitment, 1);
+        }
+        assert_eq!(run([5, 6, 7]), 3);
     }
 
     /// The cached value opens only after the same sequence of commitments.
@@ -441,6 +448,8 @@ mod tests {
         // One part's file does not pass for another's.
         fs::copy(dir.path().join("part0"), dir.path().join("part1")).unwrap();
         assert_eq!(run(5, 1, 250), (Fr::from(250), 0));
+        // Without its checkpoint, a run with other commitments does not stop.
+        fs::remove_file(dir.path().join("job.ckpt")).unwrap();
         assert_eq!(run(6, 0, 300), (Fr::from(300), 0));
     }
 }
