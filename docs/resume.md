@@ -1,211 +1,234 @@
-# Checkpoint ve resume
+# Checkpoints and resume
 
-## Nasıl çalışıyor
+How a job is saved while it runs, how it continues after an interruption, how this was tested, and
+what it costs and saves.
 
-Bellek içi KZG prover'ı commitment'ları MSM motoru (`MsmAccel`) üzerinden, sırayla hesaplar. Maskeler konum
-indeksli olduğu için n'inci çağrının girdisi aynı işin her çalışmasında aynıdır. `ResumableMsm` bu motoru sarar:
+## How it works
 
-1. Her commitment'ı hesapladıktan sonra checkpoint'e ekler. Dosyayı ayrı bir thread atomik olarak yeniler; prover diski
-   beklemez.
-2. Devam ederken prover baştan çalışır; witness, maskeler, polinomlar ve transcript yeniden türetilir.
-3. n'inci çağrıda polinomun etiketi (anahtarlı hash) yeniden hesaplanır. Kayıttakiyle aynıysa MSM atlanır.
-   Değilse iş durur (aşağıda).
+The in-memory KZG prover computes its commitments in order, through the MSM engine (`MsmAccel`).
+Because masks are indexed by position, the input of the n-th call is the same in every run of the
+same job. `ResumableMsm` wraps this engine:
 
-Commitment'lar için halo2 prover'ında değişiklik yapılmadı. Transcript kaydına da gerek kalmadı: commitment'lar aynı olduğu
-için transcript kendiliğinden aynı çıkar.
+1. After computing a commitment, it adds it to the checkpoint. A separate thread replaces the file
+   atomically; the prover does not wait for the disk.
+2. When a job continues, the prover runs from the beginning; witness, masks, polynomials and
+   transcript are derived again.
+3. At the n-th call, the polynomial's tag (a keyed hash) is computed again. If it equals the recorded
+   one, the MSM is skipped. If not, the job stops (see below).
 
-### Yazım ayrı thread'de
+The commitments needed no change to the halo2 prover. Nor does the transcript have to be saved: since
+the commitments are the same, the transcript comes out the same by itself.
 
-Kayıtlar sırayla tek bir thread'de yazılır. Kuyrukta en çok bir kayıt bekler; doluysa prover durur. Ani bir kesinti en çok
-o sırada yazılan, kuyrukta bekleyen ve kuyruğa girmeyi bekleyen kayıtları kaybettirir; diskteki checkpoint her zaman
-daha eski ama geçerli bir önektir. `prove_resumable` ancak her şey diske yazılınca döner. Bekleyen bir quotient
-parçası `32 n` byte tutar.
+### Writing on a separate thread
+
+A single thread writes the saves in order. At most one save waits in the queue; if the queue is full,
+the prover waits. A sudden interruption loses at most the saves being written, waiting in the queue
+and waiting to enter it; the checkpoint on disk is always an older but valid prefix.
+`prove_resumable` returns only after everything has been written to disk. A waiting part of the
+quotient takes `32 n` bytes.
 
 ### Streaming SRS
 
-`stream_srs` SRS'i dosyalara taşır. Bu modda MSM'i motor hesaplamaz, ama her commitment için motora yine sorulur
-(`MsmAccel::commitment` kancası). Skalerler iki modda da aynı olduğu için etiketler de aynıdır: bir modda kesilen iş
-diğerinde sürdürülebilir. İş anahtarına giren SRS özeti, SRS bellekten çıkmadan önce bir kez alınır; yoksa iki mod
-farklı anahtar, dolayısıyla farklı proof üretirdi.
+`stream_srs` moves the SRS to files. In this mode the engine does not compute the MSM, but it is still
+asked about every commitment (the `MsmAccel::commitment` hook). The scalars are the same in both
+modes, and so are the tags: a job interrupted in one mode can continue in the other. The digest of the
+SRS that enters the job key is taken once, before the SRS leaves memory; otherwise the two modes would
+have different keys and therefore different proofs.
 
-Dosyalar yazılırken her bloğun özeti (BLAKE2b) bellekte tutulur ve her okumada karşılaştırılır. Dosya bozulmuş, kısalmış
-ya da değişmişse yanlış commitment hiç hesaplanmaz: iş `Error::Srs` ile durur. Checkpoint sağlam kalır; dosya
-düzeltilince iş kaldığı yerden sürer.
+While the files are written, a digest (BLAKE2b) of every block is kept in memory, and it is compared
+at every read. If a file is damaged, truncated or changed, a wrong commitment is never computed: the
+job stops with `Error::Srs`. The checkpoint stays good; once the file is repaired, the job continues
+where it stopped.
 
-### Quotient, parça parça
+### The quotient, part by part
 
-Commitment'lardan sonra en pahalı adım quotient polinomu h(X)'tir. Eskiden tek parça hesaplanıyordu ve ortasında
-kesilirse baştan başlıyordu. Artık birbirinden bağımsız parçalara bölünüyor:
+After the commitments, the most expensive step is the quotient polynomial h(X). It used to be computed
+in one piece and started over if interrupted. Now it is split into independent parts:
 
-- Genişletilmiş alan, `n` boyutlu coset'lerin birleşimidir. Satır rotasyonları aynı coset içinde kaldığı için her
-  coset, `n` boyutlu FFT'lerle tek başına hesaplanabilir (`evaluate_h_part`).
-- Bir coset üzerinde X^n sabittir. h(X) = h_0(X) + X^n h_1(X) + ... orada derecesi n'den küçük bir polinoma iner.
-  `d` parçalı bir quotient'i `d` coset belirler; katsayılar küçük bir Vandermonde sistemiyle bulunur
-  (`quotient_from_parts`).
-- Genişletilmiş alanın boyutu 2'nin kuvveti olmak zorunda olduğu için stok kod gerekenden fazla coset hesaplayabilir.
-  Merkle devresinde 8 yerine 5 coset yetiyor. Yapay test devresinde ikisi de 4, orada fark yok.
+- The extended domain is a union of cosets of size `n`. Row rotations stay within a coset, so each
+  coset can be computed on its own with FFTs of size `n` (`evaluate_h_part`).
+- X^n is constant on a coset. There h(X) = h_0(X) + X^n h_1(X) + ... reduces to a polynomial of degree
+  less than n. A quotient with `d` pieces is determined by `d` cosets; the coefficients are found with
+  a small Vandermonde system (`quotient_from_parts`).
+- The size of the extended domain must be a power of 2, so the stock code may compute more cosets than
+  needed. The Merkle circuit needs 5 cosets instead of 8. The synthetic test circuit needs 4 either
+  way, so nothing is gained there.
 
-Proof değişmez. Önceki sürümle iki devrede de (k = 14, 16) aynı hash'ler çıktı; snark-stream'in iki ayrı quotient
-yolu da k = 10'da aynı katsayıları verdi.
+The proof does not change. Both circuits (k = 14, 16) gave the same hashes as the previous version,
+and the two separate quotient paths of snark-stream gave the same coefficients at k = 10.
 
-Her parça `MsmAccel::cached` kancası üzerinden kendi dosyasında saklanır (`<ad>.<iş>.quotient.<parça>`). Witness
-bilgisinden türediği için XChaCha20-Poly1305 ile şifrelenir; anahtar K'dan türetilir, her yazmada yeni rastgele nonce
-kullanılır.
+Each part is stored in a file of its own through the `MsmAccel::cached` hook
+(`<name>.<job>.quotient.<part>`). It is derived from the witness and therefore encrypted with
+XChaCha20-Poly1305; the key is derived from K, and every write uses a new random nonce.
 
-Dosya; işe (anahtar), parça numarasına ve o ana kadarki bütün etiketlere (AAD) bağlıdır. Başka bir durumdan kalan,
-başka parçaya ait ya da bozulmuş dosya açılmaz ve yalnızca o parça yeniden hesaplanır. Bu, tasarım dokümanındaki
-"yeniden türetilen değerle karşılaştır" kuralından farklıdır: değer yeniden hesaplanmaz, onu belirleyen girdilerin
-aynı olduğu doğrulanır.
+The file is bound to the job (through the key), to its part number and to all tags so far (as
+associated data). A file left over from another state, belonging to another part, or damaged does not
+open, and only that part is computed again. This differs from the design document's rule "compare with
+the recomputed value": the value is not recomputed; instead, the inputs that determine it are checked
+to be the same.
 
-Proof güvenle saklandıktan sonra `discard_checkpoint` işin bütün dosyalarını siler; öldürülen çalışmalardan kalan
-geçici dosyalar da buna dahildir. Aynı yoldaki başka bir işin dosyalarına dokunmaz.
+Once the proof is stored safely, `discard_checkpoint` deletes all files of the job, including
+temporary files left by killed runs. It does not touch the files of another job on the same path.
 
-Bir etiketin tutmaması, aynı işin önceki çalışmasının farklı bir polinoma aynı maskelerle taahhüt verdiğini gösterir.
-İş `Error::Diverged` ile durur, checkpoint olduğu gibi kalır ([security.md](security.md)).
+A tag that does not match shows that an earlier run of the same job committed to a different
+polynomial with the same masks. The job stops with `Error::Diverged` and the checkpoint is left as it
+is ([security.md](security.md)).
 
-## Checkpoint dosyasında ne var
+## What is in the checkpoint file
 
-`magic | sürüm | job_id | sayı | (etiket, commitment)* | MAC`. Seed, witness, maske ya da polinom yok. Commitment'lar
-zaten proof'un parçası. `job_id`, MAC anahtarı ve etiket anahtarı iş anahtarı K'dan türetilir; bu yüzden seed, devre,
-girdi, witness ya da şema sürümü farklıysa checkpoint reddedilir.
+`magic | version | job_id | count | (tag, commitment)* | MAC`. There is no seed, witness, mask or
+polynomial. The commitments are part of the proof anyway. `job_id`, the MAC key and the tag key are
+derived from the job key K; a checkpoint is therefore rejected if the seed, circuit, input, witness or
+scheme version differs.
 
-Aynı işi yürüten başka bir süreç daha ilerideyse onun checkpoint'i korunur.
+If another process running the same job is further ahead, its checkpoint is kept.
 
-Reddedilen dosya silinmez, `<ad>.rejected.<benzersiz>` olarak kenara alınır ve iş baştan başlar. Checkpoint yazılamazsa proof
-yine tamamlanır, ilk hata `save_error` ile bildirilir. Sonraki kayıtlar yine denenir; her biri o ana kadarki bütün
-commitment'ları içerdiği için kısa süren bir disk hatası ilerleme kaybettirmez.
+A rejected file is not deleted but moved aside as `<name>.rejected.<unique>`, and the job starts over.
+If the checkpoint cannot be written, the proof is still completed and the first error is reported in
+`save_error`. Later saves are still attempted; each contains all commitments so far, so a short disk
+failure loses no progress.
 
-**Tasarım dokümanından farklar:** HMAC-SHA256 yerine anahtarlı BLAKE2b; aşama sınırı yerine her commitment'tan sonra
-kayıt.
+**Differences from the design document:** keyed BLAKE2b instead of HMAC-SHA256; a save after every
+commitment instead of at phase boundaries.
 
-## Testler (k = 8)
+## Tests (k = 8)
 
-E1 ve E2 ayrıca Merkle devresinde k = 11'de denendi ve aynı sonucu verdi.
+E1 and E2 were also run on the Merkle circuit at k = 11, with the same result.
 
-| Deney | Ne denendi | Sonuç |
+| Experiment | What was tried | Result |
 |---|---|---|
-| E1 + E2 | Her commitment'tan ve her quotient parçasından sonra kesip 2, 4 veya 8 thread ile devam | Hep referans proof |
-| E3 | Her kayıttan sonra kesip bellek → streaming, streaming → bellek ve streaming → streaming devam | Referans proof |
-| Streaming | Checkpoint tamamken SRS dosyaları silindi | Referans proof; SRS hiç okunmadı |
-| E5 | Aynı dosyadan aynı anda iki devam | İki özdeş proof |
-| E6 | Başka seed, başka devre, bozuk, yeni sürüm, yarım dosya | Hepsi reddedildi, iş baştan bitti |
-| E6 | Küçük bir dosyada her byte'ı bozma ve her uzunlukta kesme | Hepsi reddedildi |
-| Quotient | Bozuk veya silinmiş parça, silinmiş checkpoint, aynı yolda başka iş | Referans proof; yalnızca o parça yeniden hesaplandı |
-| Rastgele | 40 senaryo (k = 6): aynı yolda iki iş; kesinti, thread sayısı ve bellek modu rastgele; dosyalar bozuluyor, siliniyor, yer değiştiriyor, eskisiyle değiştiriliyor | Hep referans proof |
-| E7 | Gerçek süreci art arda `SIGKILL` ile öldürme, thread sayısını değiştirme | Referans proof |
+| E1 + E2 | Interrupt after every commitment and every part of the quotient; continue with 2, 4 or 8 threads | Always the reference proof |
+| E3 | Interrupt after every save; continue memory → streaming, streaming → memory and streaming → streaming | Reference proof |
+| Streaming | SRS files deleted while the checkpoint is complete | Reference proof; the SRS was never read |
+| E5 | Two simultaneous resumes from the same file | Two identical proofs |
+| E6 | Another seed, another circuit, a damaged file, a newer version, half a file | All rejected; the job finished from the start |
+| E6 | In a small file, damage every byte and truncate at every length | All rejected |
+| Quotient | A damaged or deleted part, a deleted checkpoint, another job on the same path | Reference proof; only that part was computed again |
+| Random | 40 scenarios (k = 6): two jobs on the same path; random interruptions, thread counts and memory modes; files damaged, deleted, swapped and replaced by older ones | Always the reference proof |
+| E7 | Kill the real process repeatedly with `SIGKILL`, changing the thread count | Reference proof |
 
-Rastgele test, bilerek eklenen iki hatayı (quotient dosyasını konumuna bağlamamak, MAC'i denetlememek) ilk 20 senaryoda
-yakaladı.
+The random test caught two deliberately added bugs (not binding a quotient file to its position, not
+checking the MAC) within the first 20 scenarios.
 
-`scripts/kill_and_resume.sh` aynı denemeyi büyük boyutta yapar. k = 17'de her birkaç kayıtta bir öldürülen ve her seferinde
-başka thread sayısıyla sürdürülen iş, kesintisiz proof'la aynı dosyayı verdi (CI'da çalışmaz).
+`scripts/kill_and_resume.sh` does the same at a larger size. At k = 17, a job killed every few saves
+and continued with a different thread count each time gave the same file as the uninterrupted proof
+(this does not run in CI).
 
-`SIGKILL` süreç ölümünü dener. Elektrik kesintisinde diske inmemiş yazmalar da kaybolur. `scripts/power_loss.sh` bunu
-checkpoint'in durduğu dosya sistemini iş sürerken kapatarak taklit eder. CI'da ext4 ve XFS'te 18'er kesintinin hiçbirinde
-bildirilmiş bir kayıt kaybolmadı. `fsync` etkisizleştirildiğinde aynı deneme bütün kayıtları kaybetti. Veri güvende
-olmadan "yazdım" diyen diskler kapsam dışı.
+`SIGKILL` tests the death of a process. A power failure also loses writes that have not reached the
+disk. `scripts/power_loss.sh` imitates this by shutting down the checkpoint's file system while the
+job runs. In CI, none of 18 cuts each on ext4 and XFS lost a save that had been reported. With `fsync`
+disabled, the same experiment lost all saves. Disks that report data as written before it is safe are
+out of scope.
 
-## Maliyet ve kazanç
+## Cost and savings
 
-Apple M1, 8 thread, üç çalıştırmanın ortancası. "Devam" yüzdeleri checkpoint'siz baştan başlamaya göredir.
-Parantez içindeki değer, kesintinin sürenin yaklaşık yüzde kaçında olduğudur. Ölçülen sürüm: `7b66292`.
+Apple M1, 8 threads, median of three runs. The "resume" percentages are relative to starting over
+without a checkpoint. The value in parentheses is roughly how far into the run the interruption came.
+Measured version: `7b66292`.
 
-### Merkle üyelik devresi
+### Merkle membership circuit
 
-20 seviyeli ağaçta toplu üyelik: gizli kimlikler ve yollar, tek açık kök. Hash, circomlib ile aynı parametreli
-Poseidon (BN254, 8 + 57 tur); yayımlanmış test vektörüyle doğrulandı. 12 commitment, 5 quotient parçası var.
+Batched membership in a tree of 20 levels: secret identities and paths, one public root. The hash is
+Poseidon with the same parameters as circomlib (BN254, 8 + 57 rounds), checked against a published
+test vector. There are 12 commitments and 5 parts of the quotient.
 
 | | k = 14 | k = 16 | k = 18 | k = 20 † |
 |---|---|---|---|---|
-| Üyelik sayısı | 11 | 46 | 186 | 745 |
-| Quotient dosyaları, toplam | 2,6 MB | 10,5 MB | 41,9 MB | 167,8 MB |
-| Checkpoint'siz | 500 ms | 1890 ms | 7272 ms | 31966 ms |
-| Checkpoint yazarak | +%30 | +%5 | +%8 | +%1 |
-| Quotient başlamadan (%25-31) | %105 | %82 | %86 | %81 |
-| 1/5 parça hazır (%33-39) | %103 | %74 | %84 | %90 |
-| 2/5 parça hazır (%40-48) | %82 | %67 | %87 | %72 |
-| 5/5 parça hazır (%63-74) | %58 | %46 | %52 | %47 |
-| En sonda | %15 | %15 | %16 | %25 |
+| Memberships | 11 | 46 | 186 | 745 |
+| Quotient files, total | 2.6 MB | 10.5 MB | 41.9 MB | 167.8 MB |
+| Without a checkpoint | 500 ms | 1890 ms | 7272 ms | 31966 ms |
+| Writing checkpoints | +30% | +5% | +8% | +1% |
+| Resume before the quotient (25-31%) | 105% | 82% | 86% | 81% |
+| Resume with 1/5 parts ready (33-39%) | 103% | 74% | 84% | 90% |
+| Resume with 2/5 parts ready (40-48%) | 82% | 67% | 87% | 72% |
+| Resume with 5/5 parts ready (63-74%) | 58% | 46% | 52% | 47% |
+| Resume at the very end | 15% | 15% | 16% | 25% |
 
-† k = 20 ölçümü gürültülü: sırasında takas (swap) alanı 1,9 GB'tan 4,5 GB'a çıktı ve yük ortalaması 23'e ulaştı. %1'lik ek
-yük bu yüzden güvenilir değil. Diğer sütunlarda da birkaç puanlık oynama var: k = 18'de 2/5 parçanın 1/5'ten yavaş
-görünmesi bunu gösteriyor.
+† The k = 20 measurement is noisy: during it, swap grew from 1.9 GB to 4.5 GB and the load average
+reached 23. The 1% overhead is therefore not reliable. The other columns also vary by a few points, as
+2/5 parts looking slower than 1/5 at k = 18 shows.
 
-Bu ölçümden sonra etiket hesabı çekirdeklere dağıtıldı (4096 katsayılık bloklar; checkpoint biçimi 2). k = 18'de bir
-etiketin hesabı 13,8 ms'den 2,6 ms'ye, en sondaki kesintiden devam 1090 ms'den 995 ms'ye indi (dönüşümlü koşuların en
-iyisi). Tablodaki süreler yenilenmedi. Eski biçimdeki checkpoint'ler reddedilir ve iş baştan başlar.
+After this measurement, computing the tags was spread over the cores (blocks of 4096 coefficients;
+checkpoint format 2). At k = 18, computing one tag went from 13.8 ms to 2.6 ms, and resuming at the
+very end from 1090 ms to 995 ms (best of alternating runs). The times in the table were not measured
+again. Checkpoints in the old format are rejected and the job starts over.
 
-Sonra dosya yazımı ayrı bir thread'e alındı. Ek yük, iki sürümün dönüşümlü koşularında:
+Then file writing moved to a separate thread. Overhead in alternating runs of the two versions:
 
 | | k = 14 | k = 16 | k = 18 |
 |---|---|---|---|
-| Prover diski beklerken | +%20-22 | +%0-9 | +%2-7 |
-| Ayrı thread'de | +%4-5 | +%1-2 | ortanca +%2 |
+| Prover waits for the disk | +20-22% | +0-9% | +2-7% |
+| Separate thread | +4-5% | +1-2% | median +2% |
 
-k = 18'de yeni sürümün yedi koşusu -%5 ile +%12 arasında dağıldı (beşi +%0,6 ile +%2,3 arasında). Diğer sütunlarda sürüm başına iki
-(k = 16) veya üç koşu var.
+At k = 18, seven runs of the new version ranged from -5% to +12% (five of them from +0.6% to +2.3%).
+The other columns have two (k = 16) or three runs per version.
 
-### Yapay test devresi
+### Synthetic test circuit
 
-Bütün argümanları (lookup, shuffle, iki faz) içeren devre. 15 commitment, 4 quotient parçası. Yalnızca k = 18
-ölçüldü: checkpoint'siz 6878 ms, checkpoint yazarak +%7, dosyalar 33,6 MB.
+A circuit with all arguments (lookup, shuffle, two phases): 15 commitments, 4 parts of the quotient.
+Only k = 18 was measured: 6878 ms without a checkpoint, +7% when writing checkpoints, 33.6 MB of
+files.
 
-| Kesinti anı | Devam |
+| Interrupted | Resume |
 |---|---|
-| Quotient başlamadan (%35) | %86 |
-| 1/4 parça hazır (%45) | %79 |
-| 2/4 parça hazır (%54) | %82 |
-| 4/4 parça hazır (%71) | %60 |
-| En sonda | %28 |
+| Before the quotient (35%) | 86% |
+| 1/4 parts ready (45%) | 79% |
+| 2/4 parts ready (54%) | 82% |
+| 4/4 parts ready (71%) | 60% |
+| At the very end | 28% |
 
 ### Streaming SRS (Merkle)
 
-SRS bellekte tutulmaz, her commitment için diskten 65536 noktalık bloklarla okunur. Yüzdeler streaming modunda baştan
-başlamaya göredir.
+The SRS is not kept in memory; for every commitment it is read from disk in blocks of 65536 points.
+Percentages are relative to starting over in streaming mode.
 
 | | k = 14 | k = 16 |
 |---|---|---|
-| Checkpoint'siz | 1113 ms | 3395 ms |
-| Checkpoint yazarak | +%7 | +%11 |
-| Quotient başlamadan (%29-34) | %68 | %82 |
-| 1/5 parça hazır (%35-38) | %70 | %73 |
-| 2/5 parça hazır (%42) | %69 | %66 |
-| 5/5 parça hazır (%53-62) | %56 | %53 |
-| En sonda | %7 | %8 |
+| Without a checkpoint | 1113 ms | 3395 ms |
+| Writing checkpoints | +7% | +11% |
+| Resume before the quotient (29-34%) | 68% | 82% |
+| Resume with 1/5 parts ready (35-38%) | 70% | 73% |
+| Resume with 2/5 parts ready (42%) | 69% | 66% |
+| Resume with 5/5 parts ready (53-62%) | 56% | 53% |
+| Resume at the very end | 7% | 8% |
 
-Aynı oturumda bellekteki SRS ile k = 16 proof'u 1890 ms sürdü; streaming yaklaşık %80 daha yavaş. Commitment'lar
-daha pahalı olduğu için hepsini atlamak da daha çok kazandırıyor.
+In the same session, the k = 16 proof with the SRS in memory took 1890 ms; streaming is about 80%
+slower. Since commitments cost more here, skipping all of them also saves more.
 
-### Yorum
+### Interpretation
 
-- **Asıl kazanç quotient bittikten sonra.** Quotient bitince baştan başlamanın yaklaşık yarısı, en sonda k = 14-18'de
-  yaklaşık altıda biri yetiyor. Quotient'in ortasında kazanç genel olarak artıyor ama ölçüm gürültüsüne yakın.
-- **Quotient'ten önceki kazanç sınırlı.** Atlanan yalnızca MSM'ler; FFT'ler ve çarpım polinomları tekrarlanıyor.
-  k = 14'te bu kesintide devam etmek baştan başlamaktan hızlı değil (%103-105).
-- **Ek yük artık küçük:** k = 14'te %4-5, k = 16 ve 18'de yaklaşık %2. Tablolardaki ek yükler eski sürüme ait.
+- **The real saving comes after the quotient.** Once the quotient is finished, about half of the time
+  of starting over is enough; at the very end, about a sixth at k = 14-18. In the middle of the
+  quotient the saving generally grows, but it is close to the measurement noise.
+- **The saving before the quotient is limited.** Only the MSMs are skipped; the FFTs and the product
+  polynomials are repeated. At k = 14, resuming from such an interruption is no faster than starting
+  over (103-105%).
+- **The overhead is now small:** 4-5% at k = 14 and about 2% at k = 16 and 18. The overheads in the
+  larger tables belong to the older version.
 
-### Parçalı hesabın proof süresine etkisi
+### Effect of the split on proving time
 
-Checkpoint'siz, 8 thread, önceki sürümle (`bbd65ff`) dönüşümlü çalıştırılarak ölçüldü:
+Without a checkpoint, 8 threads, run in alternation with the previous version (`bbd65ff`):
 
 | | k = 14 | k = 16 |
 |---|---|---|
-| Merkle (8 yerine 5 coset) | %8 daha kısa | %12 daha kısa |
-| Yapay devre (ikisi de 4 coset) | %4 daha uzun | sonuç belirsiz, ölçüm gürültülü |
+| Merkle (5 cosets instead of 8) | 8% shorter | 12% shorter |
+| Synthetic circuit (4 cosets either way) | 4% longer | inconclusive, noisy measurement |
 
 ```bash
 cargo run --release -p reprove-halo2 --example resume_cost
 cargo run --release -p reprove-halo2 --example resume_cost merkle 14 16 18
 ```
 
-## Sınırlar
+## Limits
 
-- Streaming SRS yalnızca küçük devrelerde (testler k = 8 ve 11, süre ölçümü k = 14 ve 16) denendi; Merkle
-  devresinde tepe belleği yalnızca %7-8 azaltıyor ([memory.md](memory.md)).
-- SRS bellekteyse ya da dosyaları başka bir süreç yazdıysa (`streaming_params`) içeriği denetlenmez. Hesap sırasında
-  bozulan bir commitment checkpoint'e doğru etiketle girer ve çıkan proof doğrulanmaz. Bu yüzden her proof
-  yayımlanmadan önce doğrulanmalı; doğrulanmıyorsa checkpoint silinip iş baştan başlatılmalı.
-- snark-stream'in `SS_OOC_REPLACE` quotient yolu kullanılırsa quotient parçaları saklanmaz ve ara değerler diske
-  şifresiz yazılır. ReProve bu yolu açmaz.
-- Quotient dosyaları toplam `d * n * 32` byte tutar: Merkle devresinde k = 20 için yaklaşık 168 MB. Seed'i ele
-  geçiren ve witness'ı tahmin edebilen biri dosyayı da açabilir ([seed.md](seed.md)).
+- The streaming SRS was tried only on small circuits (tests at k = 8 and 11, timings at k = 14 and
+  16); on the Merkle circuit it reduces peak memory by only 7-8% ([memory.md](memory.md)).
+- If the SRS is in memory, or its files were written by another process (`streaming_params`), its
+  contents are not checked. A commitment corrupted during the computation enters the checkpoint with a
+  correct tag, and the resulting proof does not verify. Every proof should therefore be verified before
+  it is published; if it does not verify, delete the checkpoint and start the job over.
+- If snark-stream's `SS_OOC_REPLACE` quotient path is used, parts of the quotient are not saved and
+  intermediate values are written to disk unencrypted. ReProve does not enable this path.
+- The quotient files take `d * n * 32` bytes in total: about 168 MB for the Merkle circuit at k = 20.
+  Someone who obtains the seed and can guess the witness can also open them ([seed.md](seed.md)).

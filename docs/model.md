@@ -1,52 +1,56 @@
-# Checkpoint modeli (TLA+)
+# Checkpoint model (TLA+)
 
-`spec/Checkpoint.tla`, checkpoint açma, commitment hesaplama, kaydetme ve quotient parçası adımlarını modeller. TLC
-aşağıdaki küçük boyutlarda bütün sıralamaları dener.
+`spec/Checkpoint.tla` models opening a checkpoint, computing commitments, saving, and the steps for
+the parts of the quotient. TLC, the model checker, tries every ordering at the small sizes given
+below.
 
-- Aynı yolda birden çok süreç çalışabilir; işleri aynı ya da farklı olabilir.
-- Dosyaları ayrı bir thread yazar: prover, en çok iki kayıt beklerken ilerleyebilir.
-- Süreç herhangi iki adım arasında öldürülebilir; bekleyen kayıtlar kaybolur.
-- Diske erişen biri dosyayı bozabilir, silebilir, eski bir checkpoint'i geri koyabilir, quotient parçalarını
-  değiştirebilir.
+- Several processes may work on the same path; their jobs may be the same or different.
+- A separate thread writes the files: the prover can move on while at most two saves are waiting.
+- A process may be killed between any two steps; waiting saves are then lost.
+- Someone with access to the disk may damage or delete the file, put back an old checkpoint, or
+  replace parts of the quotient.
 
-## Denetlenenler
+## What is checked
 
-- **ProofIsRight:** Proof'a yalnızca o işin doğru değerleri girer.
-- **CheckpointIsRight:** Bozulmamış her checkpoint, kendi işinin commitment'larının bir önekidir.
-- **EveryoneFinishes:** Kesintiler ve müdahaleler bitince her süreç tamamlanır.
-- **ProgressIsKept:** Tek işte ve dürüst diskte, iki süreç birlikte çalışsa da kaydedilmiş commitment kaybolmaz.
+- **ProofIsRight:** only the right values of a job enter its proof.
+- **CheckpointIsRight:** every undamaged checkpoint is a prefix of its own job's commitments.
+- **EveryoneFinishes:** once interruptions and tampering stop, every process finishes.
+- **ProgressIsKept:** with a single job and an honest disk, no saved commitment is lost, even if two
+  processes run together.
 
-## Sonuçlar
+## Results
 
-3 commitment (2'si quotient'ten önce), 2 quotient parçası:
+3 commitments (2 of them before the quotient), 2 parts of the quotient:
 
-| Ayar | Kapsam | Beklenen | Farklı durum |
+| Configuration | Scope | Expected | Distinct states |
 |---|---|---|---|
-| Safety | 2 süreç, 2 iş, 2 kesinti, 2 müdahale | Geçer | 6.193.944 |
-| Liveness | 2 süreç, 2 iş, 1 kesinti, 1 müdahale | Geçer | 217.746 |
-| Progress | 2 süreç, 1 iş, 3 kesinti | Geçer | 4.116 |
-| NoAtomicSave | Dosya yerinde yazılırsa | **Hata:** kesinti kayıtlı ilerlemeyi siler | |
-| NoJobCheck | İş kimliği denetlenmezse | Geçer: etiketler tek başına yeter | 9.348 |
-| NoChecks | İş kimliği ve etiket denetlenmezse | **Hata:** başka işin commitment'ı proof'a girer | |
+| Safety | 2 processes, 2 jobs, 2 interruptions, 2 acts of tampering | Passes | 6,193,944 |
+| Liveness | 2 processes, 2 jobs, 1 interruption, 1 act of tampering | Passes | 217,746 |
+| Progress | 2 processes, 1 job, 3 interruptions | Passes | 4,116 |
+| NoAtomicSave | The file is written in place | **Fails:** an interruption erases saved progress | |
+| NoJobCheck | The job id is not checked | Passes: the tags are enough on their own | 9,348 |
+| NoChecks | Neither the job id nor the tags are checked | **Fails:** another job's commitment enters the proof | |
 
-Hepsi beklendiği gibi çıktı. Hata vermesi gereken iki ayar, modelin bu sorunları yakalayabildiğini gösterir.
+All came out as expected. The two configurations that must fail show that the model can detect these
+problems.
 
-## Modelin söylemedikleri
+## What the model does not say
 
-- Kod ile model arasındaki uyum elle kuruldu; otomatik denetlenmiyor.
-- Sonuçlar yukarıdaki boyutlar için geçerli. Daha büyük boyutlar için kanıt değil.
-- Kriptografinin kusursuz, yeniden adlandırmanın atomik ve kalıcı, yeniden hesaplanan değerin aynı olduğu varsayılır.
-  Sonuncusunu testler ve CI sınıyor.
-- Disk dolması gibi yazma hataları ve seed dosyaları modelde yok.
+- The match between the code and the model was established by hand; nothing checks it automatically.
+- The results hold for the sizes above. They are not a proof for larger ones.
+- Cryptography is assumed to be perfect, renaming to be atomic and durable, and a recomputed value to
+  be the same as before. The tests and CI examine the last assumption.
+- Write errors, such as a full disk, and seed files are not in the model.
 
-## Bilinen bir yarış
+## A known race
 
-Reddedilen dosya, okunduktan sonra ayrı bir adımda `.rejected.<benzersiz>` adına taşınır. Arada başka bir süreç geçerli bir
-checkpoint yazarsa taşınan o olur. Taşıyan süreç dosyaya yeniden bakar: kendi işine aitse içindekileri devralıp geri
-kaydeder. Başka bir işin dosyasıysa kenarda kalır; o iş çalışmaya devam ettikçe dosyasını yeniden yazar, ama tam o
-sırada kesilirse ilerlemesini yeniden hesaplar. Model bunun proof'u bozmadığını gösteriyor. Yine de farklı işler için
-ayrı yollar kullanın.
+A rejected file is moved to `.rejected.<unique>` in a step separate from reading it. If another
+process writes a valid checkpoint in between, that one is moved instead. The process that moved it
+looks at the file again: if it belongs to its own job, it takes over the contents and saves them
+back. If it belongs to another job, it stays aside; that job writes its file again as it goes on, but
+if it is interrupted at exactly that moment it has to recompute its progress. The model shows that
+this does not corrupt a proof. Even so, use separate paths for different jobs.
 
 ```bash
-spec/check.sh tla2tools.jar   # TLA+ 1.7.4, Java gerekir
+spec/check.sh tla2tools.jar   # TLA+ 1.7.4, needs Java
 ```

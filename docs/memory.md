@@ -1,63 +1,69 @@
-# Bellek
+# Memory
 
-Apple M1, 16 GB, 8 thread. `memory` örneği 1 KiB ve üstündeki canlı bellek ayırmalarını sayar; anahtar üretimi,
-serbest bırakılmış sayfalar ve dosya önbelleği dahil değildir. "Hazır" sütunu proof başlamadan önce tutulan SRS,
-proving key ve tanığı, "tepe" sütunu proof sırasındaki en yüksek değeri gösterir.
+How much memory the prover needs, what reduced it, and what that costs in time.
 
-## Merkle üyelik devresi
+Apple M1, 16 GB, 8 threads. The `memory` example counts live allocations of 1 KiB and more; key
+generation, freed pages and the file cache are not included. "Ready" is what is held before proving
+starts (SRS, proving key and witness); "peak" is the highest value during the proof.
 
-SRS bellekte:
+## Merkle membership circuit
 
-| k | Önce: hazır | Önce: tepe | Şimdi: hazır | Şimdi: tepe | Tepe farkı |
+SRS in memory:
+
+| k | Before: ready | Before: peak | Now: ready | Now: peak | Change in peak |
 |---|---|---|---|---|---|
-| 14 | 56,7 MB | 71,8 MB | 10,6 MB | 25,7 MB | -%64 |
-| 16 | 226,7 MB | 287,1 MB | 42,2 MB | 102,6 MB | -%64 |
-| 18 | 906,6 MB | 1147,8 MB | 168,4 MB | 409,7 MB | -%64 |
-| 20 | 3625,5 MB | 4590,3 MB | 672,7 MB | 1637,5 MB | -%64 |
+| 14 | 56.7 MB | 71.8 MB | 10.6 MB | 25.7 MB | -64% |
+| 16 | 226.7 MB | 287.1 MB | 42.2 MB | 102.6 MB | -64% |
+| 18 | 906.6 MB | 1147.8 MB | 168.4 MB | 409.7 MB | -64% |
+| 20 | 3625.5 MB | 4590.3 MB | 672.7 MB | 1637.5 MB | -64% |
 
-SRS diskten okununca tepe değer:
+Peak when the SRS is read from disk:
 
-| k | Önce | Şimdi | Şimdi, SRS'i bellekte tutmaya göre |
+| k | Before | Now | Now, relative to keeping the SRS in memory |
 |---|---|---|---|
-| 14 | 70,0 MB | 23,9 MB | -%7 |
-| 16 | 278,8 MB | 94,3 MB | -%8 |
-| 18 | 1114,4 MB | 376,3 MB | -%8 |
-| 20 | 4456,2 MB | 1503,4 MB | -%8 |
+| 14 | 70.0 MB | 23.9 MB | -7% |
+| 16 | 278.8 MB | 94.3 MB | -8% |
+| 18 | 1114.4 MB | 376.3 MB | -8% |
+| 20 | 4456.2 MB | 1503.4 MB | -8% |
 
-## Yapay test devresi
+## Synthetic test circuit
 
-SRS bellekte:
+SRS in memory:
 
-| k | Önce: tepe | Şimdi: tepe | Tepe farkı |
+| k | Before: peak | Now: peak | Change in peak |
 |---|---|---|---|
-| 14 | 40,9 MB | 24,1 MB | -%41 |
-| 16 | 163,3 MB | 96,1 MB | -%41 |
-| 18 | 652,5 MB | 384,0 MB | -%41 |
+| 14 | 40.9 MB | 24.1 MB | -41% |
+| 16 | 163.3 MB | 96.1 MB | -41% |
+| 18 | 652.5 MB | 384.0 MB | -41% |
 
-## Ne değişti
+## What changed
 
-"Önce" sürümünde proving key; sabit sütunların, permütasyon sütunlarının ve l0, l_last, l_active polinomlarının
-genişletilmiş alandaki değerlerini saklıyordu. Merkle devresinde bu 11 polinom, her biri `8 * n * 32` byte demekti:
-k = 18'de 738 MB, hazır belleğin %81'i.
+In the "before" version, the proving key stored the values of the fixed columns, the permutation
+columns and the polynomials l0, l_last and l_active over the extended domain. In the Merkle circuit
+that was 11 polynomials of `8 * n * 32` bytes each: 738 MB at k = 18, 81% of the "ready" memory.
 
-Quotient coset coset hesaplandığı için bu değerler artık saklanmıyor. Her coset için gereken `n` değer, proving
-key'deki katsayılardan üretilip o parça bitince bırakılıyor (`ProvingKey::values_on`). l_last ve l_active, l0'ın
-kaydırılmış hâllerinden hesaplanıyor; onlar için ayrı FFT ve ayrı saklama gerekmiyor.
+Because the quotient is computed coset by coset, these values are no longer stored. The `n` values
+needed for a coset are computed from the coefficients in the proving key and released when that part
+is finished (`ProvingKey::values_on`). l_last and l_active are computed from shifted copies of l0,
+so they need no FFT and no storage of their own.
 
-Proof değişmedi. Proving key dosyasının biçimi de aynı: iki devrede (k = 11 ve 8) iki dosya biçiminde de önceki sürümle
-byte byte aynı dosya çıktı. Dosya bu yüzden hâlâ büyük; genişletilmiş değerler yazarken hesaplanıyor, okurken atlanıyor.
+The proof did not change. Neither did the format of the proving key file: for two circuits (k = 11
+and 8), both file formats gave the same file as the previous version, byte for byte. The file is
+therefore still large; the extended values are computed while writing and skipped while reading.
 
-## Bedeli
+## The price
 
-k = 14'te, önceki sürümle dönüşümlü çalıştırılan proof süresinin ortancası:
+Median proving time at k = 14, run in alternation with the previous version:
 
-| | 1 thread | 8 thread |
+| | 1 thread | 8 threads |
 |---|---|---|
-| Merkle | 1758 → 1951 ms (+%11) | 429 → 477 ms (+%11) |
-| Yapay devre | 1550 → 1709 ms (+%10) | 424 → 458 ms (+%8) |
+| Merkle | 1758 → 1951 ms (+11%) | 429 → 477 ms (+11%) |
+| Synthetic circuit | 1550 → 1709 ms (+10%) | 424 → 458 ms (+8%) |
 
-Daha büyük k'de iki sürüm dönüşümlü ölçülmedi. Ayrı oturumlardaki ölçümler k = 16'da 1683'e karşı 1890 ms, k = 18'de 6413'e
-karşı 7272 ms verdi (+%12 ve +%13); oturum farkı da buna dahil. Bu sürümün süreleri: [resume.md](resume.md).
+The two versions were not measured in alternation at larger k. Measurements from separate sessions
+gave 1683 against 1890 ms at k = 16 and 6413 against 7272 ms at k = 18 (+12% and +13%), which
+includes the difference between the sessions. For the times of this version see
+[resume.md](resume.md).
 
 ```bash
 cargo run --release -p reprove-halo2 --example memory merkle 14 16 18

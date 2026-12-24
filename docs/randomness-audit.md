@@ -1,80 +1,96 @@
-# Rastgelelik tüketim denetimi (RQ1)
+# Audit of randomness use (RQ1)
 
-**Kapsam:** `halo2/` altındaki PSE halo2 fork'u (`halo2_backend` 0.4.0, KZG; GWC ve SHPLONK).
-Bu fork'ta IPA yok. Yöntem: `rng`, `random(`, `OsRng`, `current_num_threads` ve `HashMap`/`HashSet`
-kullanımlarının taranması, prover yolunun okunması.
+This document lists every place where the prover draws randomness, says which of them depend on the
+number of threads, and describes how each one is derived now.
 
-`bf` = `cs.blinding_factors()`, `n` = 2^k. Yollar `halo2/halo2_backend/src/` altında.
+**Scope:** the PSE halo2 fork in `halo2/` (`halo2_backend` 0.4.0, KZG; GWC and SHPLONK). The fork
+has no IPA backend. Method: a search for `rng`, `random(`, `OsRng`, `current_num_threads` and
+`HashMap`/`HashSet`, followed by reading the prover's code path.
 
-| # | Aşama | Yer | Tür | Değer sayısı | Thread'e bağlı mı | Durum |
+`bf` = `cs.blinding_factors()`, `n` = 2^k. Paths are relative to `halo2/halo2_backend/src/`.
+
+| # | Phase | Location | Kind | Number of values | Depends on threads? | Status |
 |---|---|---|---|---|---|---|
-| 1 | 1 | `plonk/prover.rs`, `commit_phase` | Advice blinding satırları | blinding'li sütun başına `bf + 1` | Hayır | İndeksli |
-| 2 | 1 | aynı | Advice `Blind` | blinding'li sütun başına 1 | Hayır | İndeksli † |
-| 3 | 2 | `plonk/lookup/prover.rs`, `permute_expression_pair` | Permütasyonlu girdi ve tablo satırları | lookup başına `2(bf + 1)` | Hayır | İndeksli |
-| 4 | 2 | aynı dosya, `lookup_commit_permuted` | `Blind` | lookup başına 2 | Hayır | İndeksli † |
-| 5 | 3 | `plonk/permutation/prover.rs` | Çarpım polinomu satırları | küme başına `bf` | Hayır | İndeksli |
-| 6 | 3 | aynı | `Blind` | küme başına 1 | Hayır | İndeksli † |
-| 7 | 3 | `plonk/lookup/prover.rs`, `commit_product` | Çarpım satırları + `Blind` | lookup başına `bf` + 1 | Hayır | İndeksli († yalnız `Blind`) |
-| 8 | 3 | `plonk/shuffle/prover.rs` | Çarpım satırları + `Blind` | shuffle başına `bf` + 1 | Hayır | İndeksli († yalnız `Blind`) |
-| 9 | 4 | `plonk/vanishing/prover.rs`, `commit` | `random_poly` katsayıları | `n` | **Evet** (stokta) | İndeksli |
-| 10 | 4 | aynı | `Blind` | 1 | Hayır | İndeksli † |
-| 11 | 5 | aynı dosya, `construct` | h parçalarının `Blind`'ları | parça başına 1 | Hayır | İndeksli † |
-| 12 | 7 | `poly/kzg/multiopen/{gwc,shplonk}/prover.rs` | | 0 (`rng` parametresi kullanılmıyor) | Hayır | |
+| 1 | 1 | `plonk/prover.rs`, `commit_phase` | Advice blinding rows | `bf + 1` per blinded column | No | Indexed |
+| 2 | 1 | same | Advice `Blind` | 1 per blinded column | No | Indexed † |
+| 3 | 2 | `plonk/lookup/prover.rs`, `permute_expression_pair` | Permuted input and table rows | `2(bf + 1)` per lookup | No | Indexed |
+| 4 | 2 | same file, `lookup_commit_permuted` | `Blind` | 2 per lookup | No | Indexed † |
+| 5 | 3 | `plonk/permutation/prover.rs` | Product polynomial rows | `bf` per set | No | Indexed |
+| 6 | 3 | same | `Blind` | 1 per set | No | Indexed † |
+| 7 | 3 | `plonk/lookup/prover.rs`, `commit_product` | Product rows + `Blind` | `bf` + 1 per lookup | No | Indexed († `Blind` only) |
+| 8 | 3 | `plonk/shuffle/prover.rs` | Product rows + `Blind` | `bf` + 1 per shuffle | No | Indexed († `Blind` only) |
+| 9 | 4 | `plonk/vanishing/prover.rs`, `commit` | `random_poly` coefficients | `n` | **Yes** (in stock) | Indexed |
+| 10 | 4 | same | `Blind` | 1 | No | Indexed † |
+| 11 | 5 | same file, `construct` | `Blind`s of the pieces of h | 1 per piece | No | Indexed † |
+| 12 | 7 | `poly/kzg/multiopen/{gwc,shplonk}/prover.rs` | | 0 (the `rng` parameter is unused) | No | |
 
-† KZG'de `commit` ve `commit_lagrange`, `Blind` argümanını yok sayar. Bu değerler proof byte'larına
-girmez.
+† With KZG, `commit` and `commit_lagrange` ignore the `Blind` argument. These values never reach the
+proof bytes.
 
-"Thread'e bağlı mı" sütunu stok kodu, "Durum" bu repodaki kodu anlatır.
+The "Depends on threads?" column describes the stock code; "Status" describes the code in this
+repository.
 
-## Bulgular
+## Findings
 
-1. **Thread sayısına bağlı tek nokta 9 numara.** Stok kod thread başına bir alt seed çekiyordu. Bu hem
-   polinomu hem de sonraki çekimlerin RNG konumunu değiştiriyordu. KZG'de sonraki çekimler (10, 11) proof'a
-   girmediği için gözlenen farkın tamamı `random_poly`'den geliyor.
-2. **Diğer noktalar stokta sabit sırada çekiliyordu.** Kesintisiz çalışmada tekrar üretilebilirdiler, ama aşama
-   ortasından devam etmek RNG'nin iç durumunu gerektirirdi. Artık hepsi konum indeksli: prover, çağıranın
-   RNG'sinden başta yalnızca 32 byte'lık bir anahtar çeker ve bütün maskeler `(anahtar, etiket, satır)`
-   üçlüsünden türer. `prover_draws_only_the_key` testi bunu denetler.
-3. **Prover dışındaki `OsRng`:** `kzg/strategy.rs` içindeki kullanım toplu doğrulamaya (verifier) ait;
-   `ParamsKZG::new` ise SRS üretimine. Proof byte'larını etkilemezler.
+1. **Number 9 is the only place that depends on the thread count.** The stock code drew one sub-seed
+   per thread. This changed both the polynomial and the RNG position of every later draw. With KZG
+   the later draws (10, 11) do not reach the proof, so the whole observed difference comes from
+   `random_poly`.
+2. **The other places drew in a fixed order in the stock code.** They were reproducible in an
+   uninterrupted run, but continuing from the middle of a phase would have required the internal
+   state of the RNG. Now all of them are indexed by position: the prover draws only a 32-byte key
+   from the caller's RNG, at the start, and derives every mask from `(key, label, row)`. The test
+   `prover_draws_only_the_key` checks this.
+3. **`OsRng` outside the prover:** the use in `kzg/strategy.rs` belongs to batch verification, and
+   the one in `ParamsKZG::new` to SRS generation. Neither affects the proof bytes.
 
-## Türetmenin maliyeti
+## Cost of the derivation
 
-Proof başına `n` değer çeken tek yer 9 numaradır; diğerleri sütun başına birkaç satırdır. O adımın değer üretimi, stok
-yöntemle (thread başına bir ChaCha20 üreteci) dönüşümlü ölçüldü. Apple M1, 21 çalıştırmanın ortancası:
+Number 9 is the only place that draws `n` values per proof; the others draw a few rows per column.
+Generating the values of that step was measured in alternation with the stock method (one ChaCha20
+generator per thread). Apple M1, median of 21 runs:
 
-| k | 1 thread: stok → indeksli | 8 thread: stok → indeksli |
+| k | 1 thread: stock → indexed | 8 threads: stock → indexed |
 |---|---|---|
-| 14 | 4,38 → 4,71 ms | 1,30 → 1,31 ms |
-| 16 | 16,90 → 18,76 ms | 4,45 → 4,80 ms |
-| 18 | 55,45 → 60,08 ms | 16,62 → 17,56 ms |
-| 20 | 254,86 → 279,51 ms | 90,40 → 95,80 ms |
+| 14 | 4.38 → 4.71 ms | 1.30 → 1.31 ms |
+| 16 | 16.90 → 18.76 ms | 4.45 → 4.80 ms |
+| 18 | 55.45 → 60.08 ms | 16.62 → 17.56 ms |
+| 20 | 254.86 → 279.51 ms | 90.40 → 95.80 ms |
 
-Fark %1-11 arasında. Ölçüm sırasında makine boş değildi; k = 18 ve 20'nin tekrarında mutlak süreler değişti, fark yine
-%8-10 çıktı. 8 thread'de k = 20'deki fark yaklaşık 6 ms'dir; aynı boyutta Merkle proof'u yaklaşık 32 saniye sürüyor.
-İş anahtarının ve etiketlerin hesaplanması buna dahil değildir.
+The difference is between 1% and 11%. The machine was not idle during the measurement; when k = 18
+and 20 were repeated, the absolute times changed but the difference was again 8-10%. With 8 threads
+the difference at k = 20 is about 6 ms, while a Merkle proof of the same size takes about 32
+seconds. Computing the job key and the labels is not included.
 
 ```bash
 cargo run --release -p reprove-halo2 --example derivation_cost
 ```
 
-## Tasarım dokümanından sapmalar
+## Deviations from the design document
 
-- **İş anahtarı `vk_digest` ve şema sürümünü de içeriyor.** Dokümandaki `K = PRF(seed; pp, x, H(w))`
-  tanımında devre yalnızca `job_id`'ye giriyor. Aynı seed, x ve w ile iki farklı devre (ya da etiketlerin anlamı
-  değişmiş yeni bir ReProve sürümü) aynı K'yı alır ve aynı maskeleri farklı polinomlarda kullanırdı.
-- **Etikete `circuit: u16` eklendi.** `(aşama, tür, sütun)` 48 bit; çok devreli proof'ta iki devrenin aynı sütunu
-  aynı maskeyi alırdı. Kalan 16 bit devre indeksi oldu.
-- **Anahtar RNG üzerinden geçiyor.** `create_proof` imzası değişmesin diye prover, K'yı doğrudan almaz;
-  K'dan başlatılan RNG'nin ilk 32 byte'ını anahtar olarak kullanır. Sonuç yine yalnızca K'ya bağlıdır.
+ReProve started from a design document that is not part of this repository. The implementation
+differs from it in these points:
 
-## Maske tekrarına karşı denetim
+- **The job key also covers `vk_digest` and the scheme version.** In the document's definition,
+  `K = PRF(seed; pp, x, H(w))`, the circuit entered only `job_id`. Two different circuits with the
+  same seed, x and w (or a new version of ReProve in which the labels mean something else) would
+  have received the same K and used the same masks on different polynomials.
+- **`circuit: u16` was added to the label.** `(phase, kind, column)` takes 48 bits; in a proof for
+  several circuits, the same column of two circuits would have received the same mask. The remaining
+  16 bits became the circuit index.
+- **The key passes through an RNG.** To keep the signature of `create_proof` unchanged, the prover
+  does not take K directly; it uses the first 32 bytes of an RNG started from K as its key. The
+  result still depends only on K.
 
-Konum indeksli türetmede yanlış bir etiket, iki polinomun aynı maskeyi almasına yol açar ve gizliliği zayıflatır.
-`audit` özelliği açıkken aynı `(etiket, indeks)` ikinci kez istenirse program durur:
+## Checking that no mask is used twice
+
+With position-indexed derivation, a wrong label would give two polynomials the same mask and weaken
+zero knowledge. With the `audit` feature enabled, the program stops if the same `(label, index)` is
+requested a second time:
 
 ```bash
 cargo test --release -p reprove-halo2 --features audit
 ```
 
-Test devresinde 1 ve 3 devreli proof'larda tekrar bulunmadı. Bu bir ispat değildir; yalnızca çalıştırılan devreleri kapsar.
+No repetition was found in proofs for 1 and 3 instances of the test circuit. This is not a proof; it
+covers only the circuits that were run.
