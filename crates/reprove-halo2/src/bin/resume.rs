@@ -43,6 +43,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(e) = run.cache_error {
         eprintln!("quotient could not be cached: {e}");
     }
+    if run.diverged {
+        return Err("an earlier run of this job computed something else: use a new seed".into());
+    }
     let verified = job.verify(&run.proof);
     println!(
         "{} reused={} computed={} quotient_reused={} verified={}",

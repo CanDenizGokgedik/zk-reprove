@@ -61,6 +61,7 @@ jobs may gain nothing. Expect a few points of noise in these numbers. See
 - [x] Resume on the other architecture, from every save, in both directions (checked in CI)
 - [x] Seed files: creation, access checks, passphrase-protected copies ([docs/seed.md](docs/seed.md))
 - [x] TLA+ model of the checkpoint state machine ([docs/model.md](docs/model.md))
+- [x] Written security argument, not yet reviewed ([docs/security.md](docs/security.md))
 - [x] Time and memory measurements up to k = 20 ([docs/memory.md](docs/memory.md))
 - [x] Less memory: the proving key's extended cosets are computed on demand (peak for a Merkle batch
   at k = 20: 4.6 GB before, 1.6 GB now)
