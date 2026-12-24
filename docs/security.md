@@ -1,73 +1,94 @@
-# Güvenlik argümanı
+# Security argument
 
-Bu belge, türetilmiş maskelerin ve resume'un gizliliği neden bozmadığını anlatır. Yazılı bir argümandır; makine
-denetiminden veya bağımsız incelemeden geçmedi.
+This document argues that derived masks and resuming do not weaken zero knowledge. It is a written
+argument; it has been neither machine-checked nor independently reviewed. Reviews are welcome: the
+steps most worth attacking are assumptions 4 and 6 and the section on interruption.
 
-## Türetme
+Notation: `pp` is the SRS, `vk` the verifying key, `x` the public inputs, `w` the witness and `p` the
+order of the BN254 scalar field. A *mask* is a random value that hides the witness in a polynomial. A
+*tag* is a keyed hash of a polynomial, stored next to its commitment in the checkpoint.
+
+## Derivation
 
 ```text
-K  = BLAKE2b(anahtar = seed; sürüm, pp özeti, vk özeti, H(w), x)
-K' = ChaCha20(K, akış = SequentialRng) çıktısının ilk 32 byte'ı
-r  = ChaCha20(K', akış = etiket, blok = indeks) mod p        64 byte'tan bir alan elemanı
+K  = BLAKE2b(key = seed; version, digest of pp, digest of vk, H(w), x)
+K' = first 32 bytes of ChaCha20(K, stream = SequentialRng)
+r  = ChaCha20(K', stream = label, block = index) mod p        one field element from 64 bytes
 ```
 
-Checkpoint anahtarları (`job_id`, MAC, etiket ve quotient anahtarları) K'dan anahtarlı BLAKE2b ile, ayrı amaç
-adlarıyla türetilir.
+The checkpoint keys (the `job_id`, MAC, tag and quotient keys) are derived from K with keyed BLAKE2b
+under separate purpose names.
 
-## Varsayımlar
+## Assumptions
 
-1. Seed 32 byte, düzgün dağılımlı ve gizlidir.
-2. Anahtarlı BLAKE2b bir PRF'tir; anahtarsız BLAKE2b çakışmaya dayanıklıdır.
-3. ChaCha20, farklı (akış, blok) konumlarında rastgeleden ayırt edilemez.
-4. K hem ChaCha20'de hem BLAKE2b'de anahtar olarak kullanılır. İkisinin aynı anahtarla birlikte güvenli kaldığı
-   ayrıca varsayılır; bu, 2 ve 3'ten çıkmaz.
-5. Stok halo2 proof'u, maskeleri düzgün rastgele olduğunda witness'ı gizler.
-6. **`witness_bytes`, circuit'in atadığı bütün gizli değerleri belirler.** Bunu devreyi yazan sağlar.
+1. The seed is 32 bytes, uniformly distributed and secret.
+2. Keyed BLAKE2b is a PRF; unkeyed BLAKE2b is collision resistant.
+3. The output of ChaCha20 at distinct (stream, block) positions is indistinguishable from random.
+4. K is used as a key both in ChaCha20 and in BLAKE2b. That the two remain secure together under the
+   same key is a separate assumption; it does not follow from 2 and 3.
+5. A stock halo2 proof hides the witness when its masks are uniformly random.
+6. **`witness_bytes` determines every secret value the circuit assigns.** The author of the circuit
+   has to ensure this.
 
-## Tek proof
+## A single proof
 
-Sırayla değiştirerek ilerleriz; her adımda saldırgan farkı göremez:
+We proceed by replacing one thing at a time; at no step can the attacker see a difference:
 
-1. K, farklı iş girdileri için bağımsız rastgele anahtarlarla değiştirilir (varsayım 2). İki farklı işin girdisi
-   aynı kodlamaya düşmez: uzunluğu değişen tek alan x'tir ve sondadır. x bütün devrelerin bütün
-   açık girdi sütunlarını, her listenin uzunluğuyla birlikte içerir. GWC ve SHPLONK ile açılan iki proof ayrı işlerdir.
-2. K' ve checkpoint anahtarları bağımsız rastgele değerlerle değiştirilir (2, 3, 4).
-3. Her r, düzgün rastgele 64 byte'ın mod p değeriyle değiştirilir (3). Bunun için hiçbir (etiket, indeks) iki kez
-   kullanılmamalıdır. Etiketler 64 bite çakışmadan paketlenir; tekrarı `audit` özelliği çalıştırılan devrelerde arar.
-4. 512 bitin 254 bitlik p'ye indirgenmesi, değer başına en çok 2^-258 sapma bırakır.
+1. K is replaced by independent random keys for different job inputs (assumption 2). The inputs of two
+   different jobs never have the same encoding: the only field of variable length is x, and it comes
+   last. x contains all public input columns of all circuits, together with the length of every list.
+   Two proofs opened with GWC and with SHPLONK are separate jobs.
+2. K' and the checkpoint keys are replaced by independent random values (2, 3, 4).
+3. Every r is replaced by 64 uniformly random bytes mod p (3). This requires that no (label, index)
+   is used twice. Labels are packed into 64 bits without collisions; the `audit` feature looks for
+   repetitions in the circuits that are run.
+4. Reducing 512 bits modulo the 254-bit p leaves a bias of at most 2^-258 per value.
 
-Sonuçta proof'un dağılımı, bağımsız rastgele maskeli stok proof'unkidir. Varsayım 5 geçerlidir.
+In the end the proof is distributed like a stock proof with independent random masks, and assumption
+5 applies.
 
-Sıraya veya thread'e göre okumak bir şey değiştirmez: aynı dizinin elemanları farklı sırayla okunur.
+Reading in a different order, or from different threads, changes nothing: the elements of the same
+sequence are read in another order.
 
-## Kesinti ve devam
+## Interruption and resume
 
-Varsayım 6 altında bütün prover mesajları ve challenge'lar işin girdilerinden ve K'dan belirlenir. Bu yüzden her
-çalışma, kesilmiş olsun olmasın, **aynı** transcript'in bir önekidir. Aynı maskeyle iki farklı polinomun ya da aynı
-taahhüde iki farklı challenge'ın görülmesi mümkün değildir. Devam sayısı saldırgana yeni denklem vermez.
+Under assumption 6, all prover messages and challenges are determined by the inputs of the job and K.
+Every run, interrupted or not, is therefore a prefix of **the same** transcript. It cannot happen
+that two different polynomials appear with the same mask, or two different challenges for the same
+commitment. The number of resumes gives the attacker no new equations.
 
-Checkpoint'i gören biri şunları öğrenir:
+Someone who sees the checkpoint learns:
 
-- **Commitment'lar.** Proof'ta zaten vardır. Yarım kalan işte proof'un öneki görülür.
-- **Etiketler, `job_id`, MAC.** Anahtarlı hash çıktılarıdır; anahtarı bilmeyene rastgele görünür.
-- **Quotient dosyaları.** XChaCha20-Poly1305 ile şifrelidir. Boyutları ve sayıları devrenin ölçüsünü açık eder.
-- **İşin tekrarı.** Aynı seed ve aynı girdiyle yapılan işler aynı proof'u ve `job_id`'yi verir; aynı oldukları anlaşılır.
+- **The commitments.** They are in the proof anyway. For an unfinished job, a prefix of the proof is
+  visible.
+- **The tags, `job_id` and MAC.** These are outputs of keyed hashes and look random without the key.
+- **The quotient files.** They are encrypted with XChaCha20-Poly1305. Their size and number reveal
+  the size of the circuit.
+- **Repetition of a job.** Jobs with the same seed and the same inputs give the same proof and the
+  same `job_id`, so it is visible that they are the same.
 
-## Varsayım 6 bozulursa
+## If assumption 6 fails
 
-Witness üretimi belirlenimci değilse (sırası değişen bir `HashMap`, devre içinde çekilen rastgele değer) K aynı kalır
-ama polinomlar değişir. Aynı maskeler farklı polinomlarda kullanılır; iki çalışmanın çıktısını gören biri bunların
-farkını hesaplayabilir. Aynı şeye donanım hatası da yol açabilir.
+If witness generation is not deterministic (a `HashMap` whose order changes, a random value drawn
+inside the circuit), K stays the same but the polynomials change. The same masks are then used on
+different polynomials, and someone who sees the output of both runs can compute information about
+their difference. A hardware fault can lead to the same situation.
 
-MAC'i geçerli bir checkpoint'te etiketin tutmaması tam olarak bunu gösterir. Prover o anda `Error::Diverged`
-ile durur ve checkpoint'e dokunmaz; böylece sonraki her çalışma da durur. İş yeni seed'le baştan yapılmalıdır. Her kayıttan
-önce diskteki kayıt da okunup karşılaştırılır; aynı anda çalışan iki süreç farklı hesap yaparsa yalnızca biri biter.
-Bunun için klasör kısa süre kilitlenir; kilit desteklemeyen dosya sistemlerinde tam aynı anda yapılan iki kayıt
-birbirini kaçırabilir. Checkpoint yoksa, silindiyse ya da iki süreç farklı yol kullanıyorsa sapma fark edilmez. Bu denetim bir güvenlik ağıdır, varsayım 6'nın yerini tutmaz.
+A tag that does not match, in a checkpoint whose MAC is valid, shows exactly this. The prover then
+stops with `Error::Diverged` and leaves the checkpoint untouched, so every later run stops as well.
+The job must be done again from the start with a new seed.
 
-## Kapsam dışı
+Before every save, the checkpoint on disk is also read and compared: if two processes running at the
+same time compute different things, only one of them finishes. The directory is locked briefly for
+this; on file systems without lock support, two saves made at exactly the same time can miss each
+other.
 
-- Seed'in sızması: [seed.md](seed.md).
-- Süreç belleğini okuyabilen saldırgan, yan kanallar, kasıtlı hata enjeksiyonu.
-- ePrint 2026/1036'daki derleyiciyle birebir uyum. Bu argüman o makalenin teoremini kullanmıyor; karşılaştırma ayrıca
-  yapılmalı.
+Divergence is not noticed if there is no checkpoint, if it was deleted, or if the two processes use
+different paths. This check is a safety net and does not replace assumption 6.
+
+## Out of scope
+
+- A leaked seed: see [seed.md](seed.md).
+- An attacker who can read the memory of the process, side channels, deliberate fault injection.
+- An exact correspondence with the compiler in ePrint 2026/1036. This argument does not use that
+  paper's theorem; the comparison remains to be done.

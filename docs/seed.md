@@ -1,50 +1,56 @@
-# Seed
+# The seed
 
-Bütün maskeler gizli bir seed'den türetilir: `K = PRF(seed; sürüm, pp, vk, H(w), x)`. Yarıda kalan işi sürdürmek için
-aynı seed gerekir. `reprove-seed` onu üretir, saklar ve taşır.
+Every mask is derived from a secret seed: `K = PRF(seed; version, pp, vk, H(w), x)`. Continuing an
+interrupted job needs the same seed. The `reprove-seed` command creates, stores and moves it.
 
 ```bash
 cargo build --release -p reprove-seed
-reprove-seed new job.seed                    # rastgele seed üretir
-reprove-seed protect job.seed job.seed.enc   # parolayla şifreli kopya
-reprove-seed unprotect job.seed.enc job.seed # öteki makinede geri açar
-reprove-seed id job.seed                     # iki makinede aynı seed mi?
+reprove-seed new job.seed                    # create a random seed
+reprove-seed protect job.seed job.seed.enc   # make a passphrase-encrypted copy
+reprove-seed unprotect job.seed.enc job.seed # open it on the other machine
+reprove-seed id job.seed                     # do two machines hold the same seed?
 ```
 
-## Seed sızarsa ne olur?
+## What happens if the seed leaks?
 
-K'ya witness'ın özeti de girdiği için seed tek başına K'yı vermez. Ama witness'ı **tahmin edebilen** biri, her tahmin
-için K'yı hesaplayıp proof veya checkpoint'teki `job_id` ile karşılaştırabilir. Witness az sayıda olasılıktan biriyse
-(bir oy, bir yaş, bilinen bir listeden bir kişi) seed'in sızması gizliliği bitirir. Seed gizli kaldıkça bu karşılaştırma
-yapılamaz.
+A digest of the witness also enters K, so the seed alone does not give K. But someone who can
+**guess** the witness can compute K for each guess and compare it with the proof, or with the
+`job_id` in a checkpoint. If the witness is one of a few possibilities (a vote, an age, a person
+from a known list), a leaked seed ends its secrecy. As long as the seed is secret, this comparison
+cannot be made.
 
-Bu yüzden:
+Therefore:
 
-- **Her iş için yeni seed üretin.** Bir sızıntı yalnızca o işi etkiler.
-- **Proof güvenle saklandıktan sonra seed'i ve checkpoint dosyalarını silin.** SSD ve yedekler silinen veriyi
-  tutabilir; disk şifrelemesi bunu azaltır.
-- **Aynı seed'i başka işte kullanmak maskeleri tekrarlatmaz**, çünkü K işin bütün girdilerine bağlıdır. Bütün girdiler
-  aynıysa proof da aynıdır; iki proof'un aynı işe ait olduğu anlaşılır.
+- **Create a new seed for every job.** A leak then affects only that job.
+- **Delete the seed and the checkpoint files once the proof is stored safely.** SSDs and backups may
+  keep deleted data; disk encryption reduces this risk.
+- **Using the same seed for another job does not repeat masks**, because K depends on all inputs of
+  the job. If all inputs are the same, so is the proof, and it is visible that the two proofs belong
+  to the same job.
 
-Seed'i kaybetmek proof'u geçersiz kılmaz. Yarım kalan iş yeni seed'le baştan başlar.
+Losing the seed does not invalidate a proof. An unfinished job starts over with a new seed.
 
-## Dosyalar
+## Files
 
-| | Seed dosyası | Korumalı kopya |
+| | Seed file | Protected copy |
 |---|---|---|
-| İçerik | Seed açık hâlde, sağlama toplamıyla | XChaCha20-Poly1305 ile şifreli |
-| Erişim | Yalnızca sahibi (0600); başkasına açıksa okunmaz | Parola |
-| Kullanım | Prover'ın çalıştığı makinede | Taşırken ve yedeklerken |
+| Contents | The seed in the clear, with a checksum | Encrypted with XChaCha20-Poly1305 |
+| Access | Owner only (0600); refused if others can access it | Passphrase |
+| Use | On the machine that runs the prover | For transport and backup |
 
-- Seed işletim sisteminin üretecinden gelir. Var olan dosyanın üzerine hiçbir zaman yazılmaz.
-- Parola anahtarı Argon2id ile (64 MiB, 3 geçiş) türetilir. Parametreler sürüme bağlıdır; dosya daha zayıfını
-  isteyemez. Parola en az 12 karakter olmalı; uzunluk tek başına güçlü olduğunu göstermez.
-- Parola yalnızca terminalden sorulur, komut satırına yazılmaz.
-- `id`, seed'in anahtarlı 8 byte'lık özetidir. Rastgele üretilmiş bir seed hakkında işe yarar bilgi vermez.
+- The seed comes from the operating system's generator. An existing file is never overwritten.
+- The passphrase key is derived with Argon2id (64 MiB, 3 passes). The parameters are tied to the
+  version, so a file cannot ask for weaker ones. A passphrase must have at least 12 characters;
+  length alone does not make it strong.
+- The passphrase is asked for only on the terminal and never given on the command line.
+- `id` is a keyed 8-byte digest of the seed. It reveals nothing useful about a randomly generated
+  seed.
 
-## Sınırlar
+## Limits
 
-- Erişim izni yalnızca Unix'te denetlenir ve ACL'lere bakılmaz. Aynı kullanıcıyla çalışan programlar seed'i okuyabilir.
-- Seed ve K, proof sürerken bellektedir. Süreç belleğini okuyabilen bir saldırgan kapsam dışıdır.
-- Seed donanım anahtarında veya bir gizli veri kasasında (HSM, KMS) tutulamıyor.
-- Witness'ı taşımak ve korumak çağıranın sorumluluğundadır.
+- Access permissions are checked only on Unix, and ACLs are not examined. Programs running as the
+  same user can read the seed.
+- The seed and K are in memory while proving. An attacker who can read the memory of the process is
+  out of scope.
+- The seed cannot be kept in a hardware key or a secrets vault (HSM, KMS).
+- Moving and protecting the witness is the caller's responsibility.

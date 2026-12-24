@@ -1,22 +1,33 @@
-# E1: thread sayısından bağımsızlık
+# E1: independence from the thread count
 
-**Ortam:** Apple M1 (8 çekirdek), macOS, Rust 1.90, release. **Devre:** iki fazlı advice, lookup, permutation
-(public input dahil) ve shuffle içeren tek test devresi. Tek seed, k = 8, 10, 12; thread = 1, 2, 3, 4, 8; her biri iki kez.
+The question: does the same job give the same proof, byte for byte, whatever the number of threads?
 
-| k | Stok: farklı proof | zk-reprove: farklı proof | Doğrulanan (her iki durumda) |
+**Setup:** Apple M1 (8 cores), macOS, Rust 1.90, release build. **Circuit:** a single test circuit
+with two-phase advice, a lookup, a permutation (including public input) and a shuffle. One seed;
+k = 8, 10, 12; 1, 2, 3, 4 and 8 threads; each combination run twice.
+
+| k | Stock: distinct proofs | zk-reprove: distinct proofs | Verified (in both cases) |
 |---|---|---|---|
 | 8 | 5 | **1** | 10/10 |
 | 10 | 5 | **1** | 10/10 |
 | 12 | 5 | **1** | 10/10 |
 
-Doğrulama, fork'un değiştirilmemiş verifier koduyla yapıldı. `e1_threads` testi k = 8'de 300 thread'i de (thread > satır) dener.
+The proofs were verified with the fork's unmodified verifier code. The `e1_threads` test also tries
+300 threads at k = 8 (more threads than rows).
 
-Yeni hash'ler stok hash'lerin hiçbirine eşit değil ve olmaları da beklenmiyor: aynı seed'den farklı bir türetme yapılıyor.
+The new hashes equal none of the stock hashes, and are not expected to: the same seed goes through a
+different derivation.
 
-**x86-64 (E4):** CI, iki devrenin sabitlenmiş proof hash'ini (k = 8 ve 11) Linux x86-64 ve ARM64'te doğruluyor. Ayrıca iki devrede de iş her kayıttan sonra bir mimaride kesilip diğerinde sürdürülüyor (iki yönde); her seferinde o makinenin kesintisiz proof'uyla aynı sonuç bekleniyor. k = 16'da Merkle işi bir kez, quotient'in ortasında devrediliyor; sonuç Apple M1'de üretilen sabitlenmiş proof'la karşılaştırılıyor.
+**x86-64 (E4):** CI checks the pinned proof hash of two circuits (k = 8 and 11) on Linux x86-64 and
+ARM64. For both circuits, the job is also interrupted after every save on one architecture and
+continued on the other, in both directions; each time the result must equal that machine's own
+uninterrupted proof. At k = 16 a Merkle job is handed over once, in the middle of the quotient, and
+the result is compared with a pinned proof produced on an Apple M1.
 
-**Bu belgede gösterilmeyenler:** k > 12 ve maliyet. Streaming (E3) ve maliyet için: [resume.md](resume.md). Merkle üyelik devresi yalnızca k = 11'de, 1, 2, 3 ve 8 thread ile denendi (hep aynı proof). Çok devreli proof yalnızca k = 8'de, 2 devre ve 1/8 thread ile denendi.
-Süreler kontrollü ölçülmedi.
+**Not shown in this document:** k > 12, and cost. For streaming (E3) and cost see
+[resume.md](resume.md). The Merkle membership circuit was tried only at k = 11, with 1, 2, 3 and 8
+threads (always the same proof). A proof for several circuits was tried only at k = 8, with 2
+circuits and 1 or 8 threads. Times were not measured under controlled conditions.
 
 ```bash
 cargo run --release -p reprove-halo2 --example determinism
