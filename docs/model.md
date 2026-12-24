@@ -14,7 +14,7 @@ aşağıdaki küçük boyutlarda bütün sıralamaları dener.
 - **ProofIsRight:** Proof'a yalnızca o işin doğru değerleri girer.
 - **CheckpointIsRight:** Bozulmamış her checkpoint, kendi işinin commitment'larının bir önekidir.
 - **EveryoneFinishes:** Kesintiler ve müdahaleler bitince her süreç tamamlanır.
-- **ProgressIsKept:** Tek süreçte ve dürüst diskte kaydedilmiş commitment kaybolmaz.
+- **ProgressIsKept:** Tek işte ve dürüst diskte, iki süreç birlikte çalışsa da kaydedilmiş commitment kaybolmaz.
 
 ## Sonuçlar
 
@@ -22,11 +22,11 @@ aşağıdaki küçük boyutlarda bütün sıralamaları dener.
 
 | Ayar | Kapsam | Beklenen | Farklı durum |
 |---|---|---|---|
-| Safety | 2 süreç, 2 iş, 2 kesinti, 2 müdahale | Geçer | 6.531.672 |
-| Liveness | 2 süreç, 2 iş, 1 kesinti, 1 müdahale | Geçer | 244.930 |
-| Progress | 1 süreç, 3 kesinti | Geçer | 128 |
+| Safety | 2 süreç, 2 iş, 2 kesinti, 2 müdahale | Geçer | 6.193.944 |
+| Liveness | 2 süreç, 2 iş, 1 kesinti, 1 müdahale | Geçer | 217.746 |
+| Progress | 2 süreç, 1 iş, 3 kesinti | Geçer | 4.116 |
 | NoAtomicSave | Dosya yerinde yazılırsa | **Hata:** kesinti kayıtlı ilerlemeyi siler | |
-| NoJobCheck | İş kimliği denetlenmezse | Geçer: etiketler tek başına yeter | 11.298 |
+| NoJobCheck | İş kimliği denetlenmezse | Geçer: etiketler tek başına yeter | 9.348 |
 | NoChecks | İş kimliği ve etiket denetlenmezse | **Hata:** başka işin commitment'ı proof'a girer | |
 
 Hepsi beklendiği gibi çıktı. Hata vermesi gereken iki ayar, modelin bu sorunları yakalayabildiğini gösterir.

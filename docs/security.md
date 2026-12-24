@@ -60,8 +60,10 @@ ama polinomlar değişir. Aynı maskeler farklı polinomlarda kullanılır; iki 
 farkını hesaplayabilir. Aynı şeye donanım hatası da yol açabilir.
 
 MAC'i geçerli bir checkpoint'te etiketin tutmaması tam olarak bunu gösterir. Prover o anda `Error::Diverged`
-ile durur ve checkpoint'e dokunmaz; böylece sonraki her çalışma da durur. İş yeni seed'le baştan yapılmalıdır. Checkpoint yoksa ya da silindiyse sapma fark
-edilmez. Bu denetim bir güvenlik ağıdır, varsayım 6'nın yerini tutmaz.
+ile durur ve checkpoint'e dokunmaz; böylece sonraki her çalışma da durur. İş yeni seed'le baştan yapılmalıdır. Her kayıttan
+önce diskteki kayıt da okunup karşılaştırılır; aynı anda çalışan iki süreç farklı hesap yaparsa yalnızca biri biter.
+Bunun için klasör kısa süre kilitlenir; kilit desteklemeyen dosya sistemlerinde tam aynı anda yapılan iki kayıt
+birbirini kaçırabilir. Checkpoint yoksa, silindiyse ya da iki süreç farklı yol kullanıyorsa sapma fark edilmez. Bu denetim bir güvenlik ağıdır, varsayım 6'nın yerini tutmaz.
 
 ## Kapsam dışı
 

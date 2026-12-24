@@ -67,8 +67,9 @@ circuits, or two versions of the software, from using the same masks for differe
 [security.md](security.md) argues that these proofs hide the witness as stock proofs do. The argument needs one property
 from the application: the hashed witness must determine everything the circuit assigns. If it does not, two runs of one
 job use the same masks on different polynomials. ReProve notices this when an authentic checkpoint disagrees with the
-run. It then stops and leaves the checkpoint as it is, so that every later run stops too. It cannot notice it once the
-checkpoint is deleted, or between two runs at the same time.
+run. It then stops and leaves the checkpoint as it is, so that every later run stops too. The file is compared again
+before each save, under a lock, so that of two contradicting runs at the same time only one finishes. None of this helps
+once the checkpoint is deleted, or if the runs use different paths.
 
 ## 5. Checkpoints
 

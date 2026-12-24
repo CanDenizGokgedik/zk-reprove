@@ -116,7 +116,10 @@ Commit(p) ==
 
 (* write_saves, the writing thread. It writes a temporary file and renames it.  *)
 (* Without AtomicSave the checkpoint is overwritten in place, so it is          *)
-(* incomplete for a while.                                                      *)
+(* incomplete for a while. A longer checkpoint of the same job is kept.         *)
+Ahead(p, save) ==
+    file.kind = "ckpt" /\ file.job = job[p] /\ Len(file.entries) > Len(save.entries)
+
 Write(p) ==
     /\ queue[p] /= <<>>
     /\ LET save == Head(queue[p])
@@ -125,7 +128,10 @@ Write(p) ==
                   /\ done
                   /\ parts' = [parts EXCEPT ![job[p]][save.n] = PartValueFile(job[p], save.n)]
                   /\ UNCHANGED <<file, written>>
-             [] save.kind = "ckpt" /\ ~AtomicSave ->
+             [] save.kind = "ckpt" /\ Ahead(p, save) ->
+                  /\ done
+                  /\ UNCHANGED <<file, parts, written>>
+             [] save.kind = "ckpt" /\ ~Ahead(p, save) /\ ~AtomicSave ->
                   /\ file' = Garbage
                   /\ queue' = [queue EXCEPT ![p][1] = [kind |-> "half", ckpt |-> save]]
                   /\ UNCHANGED <<parts, written>>
@@ -202,7 +208,7 @@ CheckpointIsRight ==
 (* Once crashes and tampering stop, every process finishes.                    *)
 EveryoneFinishes == <>(\A p \in Procs : pc[p] = "done")
 
-(* Saved commitments are not lost. Holds for one process on an honest disk.    *)
+(* Saved commitments are not lost. Holds for one job on an honest disk.         *)
 Saved(f) == IF f.kind = "ckpt" THEN Len(f.entries) ELSE 0
 ProgressIsKept == [][Saved(file') >= Saved(file)]_vars
 =============================================================================
