@@ -115,7 +115,7 @@ jobs:
         run: rustup toolchain install 1.90 --profile minimal --component rustfmt,clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # Only the crates written here; vendored code keeps its own style.
-      - run: cargo fmt --check -p reprove-rand -p reprove-checkpoint -p reprove-halo2
+      - run: cargo fmt --check -p reprove-rand -p reprove-checkpoint -p reprove-seed -p reprove-halo2
       - run: >
           cargo clippy --workspace --all-targets --locked --no-deps
           --features reprove-halo2/audit -- -D warnings

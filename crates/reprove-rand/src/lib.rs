@@ -30,6 +30,11 @@ impl Seed {
     pub fn new(bytes: [u8; 32]) -> Self {
         Self(Zeroizing::new(bytes))
     }
+
+    /// The raw seed, for storing it.
+    pub fn expose_secret(&self) -> &[u8; 32] {
+        &self.0
+    }
 }
 
 /// What a value blinds. Discriminants are part of the derivation: never renumber
