@@ -108,7 +108,8 @@ pub struct Resumed {
     pub reused: usize,
     /// Commitments computed in this run.
     pub computed: usize,
-    /// First failure to write the checkpoint. The proof itself is unaffected.
+    /// First failure to write the checkpoint. The proof itself is unaffected, and later saves
+    /// were still tried.
     pub save_error: Option<io::Error>,
     /// Parts of the quotient read from their encrypted files, and computed in this run.
     pub quotient_reused: usize,
