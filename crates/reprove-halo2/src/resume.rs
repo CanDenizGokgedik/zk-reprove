@@ -45,7 +45,7 @@ pub enum Saved {
 pub struct Stats {
     pub reused: usize,
     pub computed: usize,
-    /// See [`crate::Resumed::diverged`].
+    /// See [`crate::prover::Resumed::diverged`].
     pub diverged: bool,
     /// First failed save. Saving stops there; proving goes on.
     pub save_error: Option<io::Error>,
