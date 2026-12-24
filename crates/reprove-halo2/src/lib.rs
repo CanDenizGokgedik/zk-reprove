@@ -34,11 +34,11 @@ use halo2curves::{
     ff::PrimeField,
 };
 use rand_core::RngCore;
-use reprove_checkpoint::{Checkpoint, Keys, Rejection};
+use reprove_checkpoint::{Checkpoint, Keys, Rejection, Sealed};
 use reprove_rand::{RandomnessSource, Seed};
 use resume::{part_path, ResumableMsm, Saved};
 use std::{
-    fs, io,
+    io,
     path::{Path, PathBuf},
 };
 
@@ -320,17 +320,13 @@ impl<C: Workload> ProvingJob<C> {
         self.pk.get_vk().get_domain().get_quotient_poly_degree()
     }
 
-    /// Deletes this job's files. Call it once the proof is stored safely.
+    /// Deletes this job's files, including what its killed runs left behind. Call it once the
+    /// proof is stored safely. A run of the same job still in progress can no longer be resumed.
     pub fn discard_checkpoint(&self, path: &Path) -> io::Result<()> {
-        let prefix = quotient_prefix(path, &self.source());
-        let parts = (0..self.quotient_parts()).map(|part| part_path(&prefix, part));
-        for file in std::iter::once(path.to_owned()).chain(parts) {
-            match fs::remove_file(file) {
-                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-                _ => {}
-            }
-        }
-        Ok(())
+        let source = self.source();
+        Checkpoint::discard(path, &source.subkey("job-id"))?;
+        let prefix = quotient_prefix(path, &source);
+        (0..self.quotient_parts()).try_for_each(|part| Sealed::discard(&part_path(&prefix, part)))
     }
 
     fn prove_with_engine(

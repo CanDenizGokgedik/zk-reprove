@@ -19,9 +19,10 @@ use std::{
     ffi::OsString,
     fmt,
     fs::{self, File},
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     process,
+    sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 use zeroize::Zeroizing;
@@ -76,8 +77,8 @@ pub struct Checkpoint {
 impl Checkpoint {
     /// Loads the checkpoint at `path`, or starts an empty one if there is none.
     ///
-    /// A file that cannot be used is moved to `<path>.rejected`, not overwritten: it may
-    /// be another job's progress.
+    /// A file that cannot be used is moved to `<path>.rejected.<unique>`, not overwritten: it
+    /// may be another job's progress.
     pub fn open(path: &Path, keys: Keys) -> io::Result<(Self, Option<Rejection>)> {
         let mut checkpoint = Self {
             path: path.to_owned(),
@@ -96,14 +97,39 @@ impl Checkpoint {
                 Ok((checkpoint, None))
             }
             Err(rejection) => {
-                match fs::rename(path, with_suffix(path, ".rejected")) {
-                    // Another process may have moved it first.
-                    Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-                    _ => {}
-                }
-                Ok((checkpoint, Some(rejection)))
+                let rejection = checkpoint.set_aside()?.then_some(rejection);
+                Ok((checkpoint, rejection))
             }
         }
+    }
+
+    /// Moves the file aside, unless a run of this job has replaced it since it was read: then
+    /// its entries are taken over. Returns whether the file was unusable.
+    fn set_aside(&mut self) -> io::Result<bool> {
+        let aside = with_suffix(&self.path, &format!(".rejected.{}", unique()));
+        match fs::rename(&self.path, &aside) {
+            Ok(()) => {}
+            // Another process moved it first.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
+            Err(e) => return Err(e),
+        }
+        let Ok(entries) = self.decode(&fs::read(&aside)?) else {
+            return Ok(true);
+        };
+        self.entries = entries;
+        self.save()?;
+        fs::remove_file(&aside)?;
+        Ok(false)
+    }
+
+    /// Deletes the job's checkpoint at `path` and what its killed runs left behind. Another
+    /// job's files stay.
+    pub fn discard(path: &Path, job_id: &[u8; 32]) -> io::Result<()> {
+        remove_temporaries(&temporary_prefix(path, job_id))?;
+        if belongs_to(path, job_id)? {
+            remove_if_present(path)?;
+        }
+        Ok(())
     }
 
     pub fn entries(&self) -> &[Entry] {
@@ -122,7 +148,8 @@ impl Checkpoint {
 
     /// Replaces the file atomically: a crash leaves the previous checkpoint or this one.
     pub fn save(&self) -> io::Result<()> {
-        write_atomic(&self.path, &self.encode())
+        let temporary = temporary_prefix(&self.path, &self.job_id);
+        write_atomic(&self.path, &temporary, &self.encode())
     }
 
     fn mac(&self, data: &[u8]) -> blake2b_simd::Hash {
@@ -187,12 +214,73 @@ impl Checkpoint {
     }
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    // Unique, so that two runs of the same job never write to one temporary file.
+/// Whether the file at `path` is a checkpoint of the given job, going by its header.
+fn belongs_to(path: &Path, job_id: &[u8; 32]) -> io::Result<bool> {
+    let mut header = Vec::new();
+    match File::open(path) {
+        Ok(file) => file.take(38).read_to_end(&mut header)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    Ok(header.len() == 38 && header.starts_with(MAGIC) && header[6..] == *job_id)
+}
+
+fn remove_if_present(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Differs between processes, and between calls in one process.
+fn unique() -> String {
+    static CALLS: AtomicU64 = AtomicU64::new(0);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let tmp = with_suffix(path, &format!(".tmp.{}.{nanos}", process::id()));
+    let call = CALLS.fetch_add(1, Ordering::Relaxed);
+    format!("{}.{nanos}.{call}", process::id())
+}
+
+/// Start of the names of a job's temporary checkpoint files. It holds the job, because a file
+/// left by a killed process may be empty and then cannot tell whose it is.
+fn temporary_prefix(path: &Path, job_id: &[u8; 32]) -> PathBuf {
+    let id: String = job_id[..8].iter().map(|b| format!("{b:02x}")).collect();
+    with_suffix(path, &format!(".{id}.tmp."))
+}
+
+/// Deletes the files whose names start with `prefix`.
+fn remove_temporaries(prefix: &Path) -> io::Result<()> {
+    let Some(name_prefix) = prefix.file_name() else {
+        return Ok(());
+    };
+    let entries = match fs::read_dir(parent(prefix)) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name
+            .as_encoded_bytes()
+            .starts_with(name_prefix.as_encoded_bytes())
+        {
+            remove_if_present(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+fn parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+fn write_atomic(path: &Path, temporary_prefix: &Path, bytes: &[u8]) -> io::Result<()> {
+    // Unique, so that two runs of the same job never write to one temporary file.
+    let tmp = with_suffix(temporary_prefix, &unique());
     let written = File::create_new(&tmp)
         .and_then(|mut file| {
             file.write_all(bytes)?;
@@ -205,10 +293,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     }
     // Make the rename itself durable.
     #[cfg(unix)]
-    {
-        let dir = path.parent().filter(|p| !p.as_os_str().is_empty());
-        File::open(dir.unwrap_or(Path::new(".")))?.sync_all()?;
-    }
+    File::open(parent(path))?.sync_all()?;
     Ok(())
 }
 
@@ -281,9 +366,56 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = saved(dir.path());
         let good = fs::read(&path).unwrap();
-        let (_, rejection) = Checkpoint::open(&path, keys(2)).unwrap();
-        assert_eq!(rejection, Some(Rejection::WrongJob));
-        assert_eq!(fs::read(with_suffix(&path, ".rejected")).unwrap(), good);
+        // Twice: the second one does not replace the first.
+        for count in 1..=2 {
+            fs::write(&path, &good).unwrap();
+            let (_, rejection) = Checkpoint::open(&path, keys(2)).unwrap();
+            assert_eq!(rejection, Some(Rejection::WrongJob));
+            let files: Vec<_> = fs::read_dir(dir.path())
+                .unwrap()
+                .map(|f| f.unwrap().path())
+                .collect();
+            assert_eq!(files.len(), count);
+            for file in files {
+                assert!(file.to_string_lossy().contains("job.ckpt.rejected."));
+                assert_eq!(fs::read(file).unwrap(), good);
+            }
+        }
+    }
+
+    /// Between reading a bad file and moving it, another run of the job saves a good one.
+    #[test]
+    fn a_good_file_is_not_set_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = saved(dir.path());
+        let mut late = Checkpoint {
+            path: path.clone(),
+            job_id: keys(1).job_id,
+            mac_key: Zeroizing::new(keys(1).mac),
+            entries: Vec::new(),
+        };
+        assert!(!late.set_aside().unwrap());
+        assert_eq!(late.entries().len(), 3);
+        let (checkpoint, rejection) = Checkpoint::open(&path, keys(1)).unwrap();
+        assert_eq!((checkpoint.entries().len(), rejection), (3, None));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1, "no leftovers");
+    }
+
+    #[test]
+    fn discard_deletes_only_the_jobs_own_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = saved(dir.path());
+        // Left by a process killed before it wrote anything.
+        let leftover = with_suffix(&temporary_prefix(&path, &keys(1).job_id), "1.2.3");
+        let unrelated = with_suffix(&temporary_prefix(&path, &keys(3).job_id), "1.2.3");
+        fs::write(&leftover, []).unwrap();
+        fs::write(&unrelated, []).unwrap();
+        Checkpoint::discard(&path, &keys(2).job_id).unwrap();
+        assert!(path.exists() && leftover.exists());
+        Checkpoint::discard(&path, &keys(1).job_id).unwrap();
+        assert!(!path.exists() && !leftover.exists() && unrelated.exists());
+        Checkpoint::discard(&path, &keys(1).job_id).unwrap();
+        Checkpoint::discard(&dir.path().join("none/job.ckpt"), &keys(1).job_id).unwrap();
     }
 
     #[test]

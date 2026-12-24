@@ -251,6 +251,11 @@ fn quotient_cache_is_per_job() {
     assert!(run.quotient_reused == 0 && run.proof == b.prove(1));
     let run = a.prove_resumable(2, &path, |_| {}).unwrap();
     assert_eq!(run.quotient_reused, a.quotient_parts());
+
+    // Finishing one job leaves the other's files alone.
+    b.discard_checkpoint(&path).unwrap();
+    let run = a.prove_resumable(2, &path, |_| {}).unwrap();
+    assert_eq!((run.computed, run.quotient_computed), (0, 0));
 }
 
 /// E5: two runs continue from one checkpoint file at the same time.
@@ -360,5 +365,6 @@ fn killed_process_resumes_to_the_reference_proof() {
         kills += 1;
     }
     assert!(kills >= 3, "only {kills} kills");
-    assert!(!dir.path().join("job.ckpt.rejected").exists());
+    // The last run deleted everything, including the temporary files of the killed ones.
+    assert_eq!(read_dir(dir.path()).len(), 0);
 }
