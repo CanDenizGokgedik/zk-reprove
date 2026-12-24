@@ -73,9 +73,10 @@ cargo test --release
 cargo test --release -p reprove-halo2 --features audit   # no mask is used twice
 cargo run --release -p reprove-halo2 --example determinism
 
-# Kill the second command at any point and run it again to resume.
+# Kill the last command at any point and run it again to resume.
 cargo run --release -p reprove-seed -- new /tmp/job.seed
-cargo run --release -p reprove-halo2 --bin resume -- --seed /tmp/job.seed 16 8 /tmp/job.ckpt
+cargo run --release -p reprove-halo2 --bin resume -- \
+  --seed /tmp/job.seed --proof /tmp/job.proof 16 8 /tmp/job.ckpt
 ```
 
 ## Layout

@@ -61,3 +61,31 @@ fn resume_tool_uses_the_seed_file() {
         .unwrap()
         .starts_with(&expected));
 }
+
+#[test]
+fn resume_tool_stores_the_proof_and_never_replaces_another_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let [proof, checkpoint] = ["proof", "job.ckpt"].map(|n| dir.path().join(n));
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_resume"))
+            .arg("--proof")
+            .arg(&proof)
+            .args([&K.to_string(), "2"])
+            .arg(&checkpoint)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    assert!(run());
+    let job = Job::new(K, [42; 32]);
+    let stored = fs::read(&proof).unwrap();
+    assert!(stored == job.prove(1) && job.verify(&stored));
+    assert!(!checkpoint.exists());
+    assert!(run(), "the same proof is already there");
+
+    fs::write(&proof, b"something else").unwrap();
+    assert!(!run());
+    assert_eq!(fs::read(&proof).unwrap(), b"something else");
+    assert!(checkpoint.exists(), "progress is kept");
+}
