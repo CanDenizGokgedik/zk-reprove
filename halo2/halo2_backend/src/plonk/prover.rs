@@ -309,8 +309,6 @@ impl<
         let params = self.params;
         let meta = &self.pk.vk.cs;
 
-        let rand = &self.rand;
-
         let advices = &mut self.advices;
         let challenges = &mut self.challenges;
 
@@ -370,6 +368,23 @@ impl<
                 };
             }
         }
+
+        // Tie the masks to the values they hide. Rows that will be overwritten do not count.
+        let usable_rows = params.n() as usize - (meta.blinding_factors() + 1);
+        let assigned: Vec<&[_]> = witness
+            .iter()
+            .flat_map(|circuit| circuit.iter().enumerate())
+            .filter_map(|(i, column)| {
+                let column = column.as_ref()?;
+                Some(if meta.unblinded_advice_columns.contains(&i) {
+                    &column[..]
+                } else {
+                    &column[..usable_rows]
+                })
+            })
+            .collect();
+        self.rand.bind(&assigned);
+        let rand = &self.rand;
 
         // commit_phase_fn fills advice columns (no defined as unblinded) with binding factors,
         // adding to the transcript its blinded affine commitments.

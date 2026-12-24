@@ -18,7 +18,7 @@ fn check<C: Workload>(job: ProvingJob<C>, expected: &str) {
 fn all_arguments_circuit() {
     check(
         Job::new(8, SEED),
-        "bde9fc0fc4054f8e1fb86810df973408c11738cdb228ad02da67bd793ad8c786",
+        "db9d8be3c51558e872b8e979149d195258045c3ef454966995eb49267512e932",
     );
 }
 
@@ -26,6 +26,6 @@ fn all_arguments_circuit() {
 fn merkle_circuit() {
     check(
         MerkleJob::new(MIN_K, SEED),
-        "fb40ae9d793eae60c8db46b3dc9cbf380a949283ee6f07d12b4168dbe52a9bf2",
+        "3f17e540582ab55b3455975fb96d13160ae472779bd43754dd2c91160cad14c2",
     );
 }

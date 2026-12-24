@@ -1,28 +1,38 @@
 //! Position-indexed blinding randomness.
 //!
-//! Every blinding value is a function of `(job key, label, index)` only, so the
-//! order, chunking and thread on which values are produced cannot affect them.
+//! Every blinding value is a function of the job key, the witness values committed so far, a
+//! label and an index only, so the order, chunking and thread on which values are produced
+//! cannot affect them.
 //!
 //! * Job key: `K = PRF(seed; scheme, pp, vk, H(w), x)`, with keyed BLAKE2b as the PRF.
-//! * Blinding key: the prover draws it from `ChaCha20(key = PRF(K; "prover-rng"))`.
-//! * Value: `r = ChaCha20(key = blinding key, stream = label)`, 64-byte block number
-//!   `index`, reduced modulo the field order.
+//! * Blinding root: the prover draws it from `ChaCha20(key = PRF(K; "prover-rng"))`.
+//! * Mask key: `M = PRF(root; H(values))`, renewed by [`RandomnessSource::bind`] before
+//!   each phase of the witness is blinded.
+//! * Value: `r = ChaCha20(key = M, stream = label)`, 64-byte block number `index`, reduced
+//!   modulo the field order.
 //!
-//! No key is used with both algorithms: [`JobKey`] keys only BLAKE2b and
-//! [`RandomnessSource`] only ChaCha20.
+//! No key is used with both algorithms.
 
-use ff::FromUniformBytes;
+use ff::{FromUniformBytes, PrimeField};
 use rand_chacha::ChaCha20Rng;
 use rand_core::{RngCore, SeedableRng};
+use rayon::prelude::*;
 use zeroize::Zeroizing;
 
 /// Version of the derivation *and* of the label assignment. It is bound into the job
 /// key, so changing where a value is used can never reuse an old value elsewhere.
 /// Bump it whenever a label's meaning changes.
-pub const SCHEME_VERSION: u32 = 4;
+pub const SCHEME_VERSION: u32 = 5;
 
 const PERSONAL: &[u8; 16] = b"ReProve-job-key\0";
 const SUBKEY_PERSONAL: &[u8; 16] = b"ReProve-subkey\0\0";
+const MASK_KEY_PERSONAL: &[u8; 16] = b"ReProve-mask-key";
+const VALUES_PERSONAL: &[u8; 16] = b"ReProve-values\0\0";
+const BLOCK_PERSONAL: &[u8; 16] = b"ReProve-val-leaf";
+
+/// Values hashed together by [`RandomnessSource::bind`]. Part of the derivation, so it must not
+/// depend on the number of threads.
+const BLOCK: usize = 4096;
 
 /// 32-bit ChaCha words per field element (64 bytes, exactly one ChaCha block).
 const WORDS_PER_ELEMENT: u128 = 16;
@@ -169,7 +179,7 @@ impl JobKey {
     }
 }
 
-/// Position-indexed source of randomness. Its key is used for nothing else.
+/// Position-indexed source of randomness. Its root key is used for nothing else.
 ///
 /// The key is wiped on drop. `ChaCha20Rng` does not wipe its own state, so short-lived
 /// copies remain in memory; reading process memory is outside the threat model.
@@ -177,7 +187,11 @@ impl JobKey {
 /// With the `audit` feature, asking one source twice for the same value panics: within
 /// one proving run that would mean two polynomials share a mask.
 pub struct RandomnessSource {
-    key: Zeroizing<[u8; 32]>,
+    root: Zeroizing<[u8; 32]>,
+    /// Digest of everything given to [`Self::bind`] so far.
+    bound: Zeroizing<[u8; 32]>,
+    /// Follows from the two above.
+    mask_key: Zeroizing<[u8; 32]>,
     #[cfg(feature = "audit")]
     used: std::sync::Mutex<std::collections::HashSet<(Label, u64)>>,
 }
@@ -189,13 +203,31 @@ impl std::fmt::Debug for RandomnessSource {
 }
 
 impl RandomnessSource {
-    /// `key` must be uniform and secret.
-    pub fn from_key(key: [u8; 32]) -> Self {
+    /// `root` must be uniform and secret.
+    pub fn from_key(root: [u8; 32]) -> Self {
+        let bound = [0; 32];
         Self {
-            key: Zeroizing::new(key),
+            mask_key: mask_key(&root, &bound),
+            root: Zeroizing::new(root),
+            bound: Zeroizing::new(bound),
             #[cfg(feature = "audit")]
             used: Default::default(),
         }
+    }
+
+    /// Makes all values from here on depend on `columns` too, in addition to what was bound
+    /// before. Called with the values about to be blinded, it keeps two runs that assign
+    /// different values from using the same masks.
+    pub fn bind<F: PrimeField>(&mut self, columns: &[&[F]]) {
+        let digests: Vec<_> = columns.iter().map(|c| column_digest(c)).collect();
+        // Every field has a fixed length, except for the list at the end.
+        let mut hash = hasher(VALUES_PERSONAL).to_state();
+        hash.update(&self.bound[..]);
+        for digest in &digests {
+            hash.update(digest.as_bytes());
+        }
+        self.bound = to_key(hash.finalize());
+        self.mask_key = mask_key(&self.root, &self.bound);
     }
 
     /// The value at `index` of the sequence named by `label`.
@@ -220,11 +252,45 @@ impl RandomnessSource {
     }
 
     fn rng_at(&self, label: Label, index: u64) -> ChaCha20Rng {
-        let mut rng = ChaCha20Rng::from_seed(*self.key);
+        let mut rng = ChaCha20Rng::from_seed(*self.mask_key);
         rng.set_stream(label.stream_id());
         rng.set_word_pos(index as u128 * WORDS_PER_ELEMENT);
         rng
     }
+}
+
+fn hasher(personal: &[u8; 16]) -> blake2b_simd::Params {
+    let mut params = blake2b_simd::Params::new();
+    params.hash_length(32).personal(personal);
+    params
+}
+
+fn to_key(hash: blake2b_simd::Hash) -> Zeroizing<[u8; 32]> {
+    Zeroizing::new(hash.as_bytes().try_into().expect("32-byte hash"))
+}
+
+fn mask_key(root: &[u8; 32], bound: &[u8; 32]) -> Zeroizing<[u8; 32]> {
+    to_key(hasher(MASK_KEY_PERSONAL).key(root).hash(bound))
+}
+
+/// Blocks are hashed in parallel, then their hashes together with the length.
+fn column_digest<F: PrimeField>(values: &[F]) -> blake2b_simd::Hash {
+    let blocks: Vec<_> = values
+        .par_chunks(BLOCK)
+        .map(|block| {
+            let mut hash = hasher(BLOCK_PERSONAL).to_state();
+            for value in block {
+                hash.update(value.to_repr().as_ref());
+            }
+            hash.finalize()
+        })
+        .collect();
+    let mut hash = hasher(VALUES_PERSONAL).to_state();
+    hash.update(&(values.len() as u64).to_le_bytes());
+    for block in &blocks {
+        hash.update(block.as_bytes());
+    }
+    hash.finalize()
 }
 
 fn next<F: FromUniformBytes<64>>(rng: &mut ChaCha20Rng) -> F {
@@ -236,9 +302,7 @@ fn next<F: FromUniformBytes<64>>(rng: &mut ChaCha20Rng) -> F {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ff::PrimeField;
     use halo2curves::bn256::Fr;
-    use rayon::prelude::*;
     use std::collections::HashSet;
 
     const L: Label = Label {
@@ -320,6 +384,44 @@ mod tests {
         }
     }
 
+    /// Values, their column and the phase all count; the number of threads does not.
+    #[test]
+    fn bound_values_change_the_masks() {
+        let long: Vec<_> = (0..2 * BLOCK as u64 + 5).map(Fr::from).collect();
+        let mut changed = long.clone();
+        changed[BLOCK + 1] += Fr::from(1);
+        let (a, b) = (&long[..3], &long[3..5]);
+        let phases: [&[&[&[Fr]]]; 9] = [
+            &[],
+            &[&[]],
+            &[&[a]],
+            &[&[a, b]],
+            &[&[b, a]],
+            &[&[&long[..5]]],
+            &[&[a], &[b]],
+            &[&[&long]],
+            &[&[&changed]],
+        ];
+        let first_value = |phases: &[&[&[Fr]]]| {
+            let mut s = source();
+            phases.iter().for_each(|columns| s.bind(columns));
+            s.field_at::<Fr>(L, 0)
+        };
+        let values = phases.map(first_value);
+        let distinct: HashSet<_> = values
+            .iter()
+            .map(|v| v.to_repr().as_ref().to_vec())
+            .collect();
+        assert_eq!(distinct.len(), phases.len());
+        for threads in [1, 3] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            assert_eq!(pool.install(|| phases.map(first_value)), values);
+        }
+    }
+
     #[cfg(feature = "audit")]
     #[test]
     #[should_panic(expected = "reused")]
@@ -333,15 +435,19 @@ mod tests {
     /// computed independently with Python's `hashlib.blake2b` and OpenSSL's `chacha20`.
     #[test]
     fn golden_vector() {
-        let hex = |i| -> String {
-            let repr = source().field_at::<Fr>(L, i).to_repr();
+        let values: Vec<_> = (0..BLOCK as u64 + 5).map(Fr::from).collect();
+        let mut bound = source();
+        bound.bind(&[&values[..], &values[..2]]);
+        let hex = |source: &RandomnessSource, i| -> String {
+            let repr = source.field_at::<Fr>(L, i).to_repr();
             repr.as_ref().iter().map(|b| format!("{b:02x}")).collect()
         };
         assert_eq!(
-            [hex(0), hex(12345)],
+            [hex(&source(), 0), hex(&source(), 12345), hex(&bound, 0)],
             [
-                "ba616c294b10e252505226317c546d9deb74a2757ebded74f5a995ee16e2ae06",
-                "6164c4dbf9ed88b4240ea93d5d78fc4beb1660b381ca7b5c7b4da82e07ecc30e",
+                "de702d27a922a83f769ab60c0753e4c1d8c0df2918b6b55cbf69465734171b1e",
+                "50b2bf296ad254f8cc4422aa150ae05847df37b17ea54d77d5ceaa99b0e0af15",
+                "9cb101f9ea84c7cf95e506c19a07a02eabb25794087bddecfae5a844c8c89525",
             ]
         );
     }

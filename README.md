@@ -30,7 +30,8 @@ delicate:
 
 1. **Masks are computed, not drawn.** Each one is a function of a secret job key and its position in
    the proof. The key depends on a secret seed and on all inputs of the job, so masks never need to be
-   stored and come out the same everywhere.
+   stored and come out the same everywhere. They also depend on the values they hide: if a faulty
+   program computes other values the second time, it gets other masks.
 2. **Finished work is saved.** A small checkpoint is written after every commitment. The parts of the
    quotient polynomial, the most expensive step after the commitments, go to encrypted files.
 3. **Resuming is repeating with shortcuts.** The prover runs from the start, but looks up expensive
@@ -46,7 +47,7 @@ delicate:
 
 Stock PSE halo2 produces a different proof for each thread count, even with a fixed seed. The
 cause is the vanishing argument's random polynomial, which is seeded per thread. Here every
-blinding value depends only on a key, a label and its position.
+blinding value depends only on the job, a label and its position.
 
 | k | Distinct proofs across 1, 2, 3, 4 and 8 threads: stock | zk-reprove |
 |---|---|---|
@@ -108,8 +109,9 @@ reprove_checkpoint::write_file("job.proof".as_ref(), &run.proof)?;
 job.discard_checkpoint("job.ckpt".as_ref())?;
 ```
 
-`secret_inputs` must determine every value the circuit assigns; otherwise the same masks can end
-up on different polynomials ([docs/security.md](docs/security.md)). Use a new seed for each job.
+`secret_inputs` stands for the witness, and witness generation must be deterministic: otherwise the job
+cannot be resumed and, in circuits with several advice phases, two proofs of it could leak information
+([docs/security.md](docs/security.md)). Use a new seed for each job.
 [`own_circuit.rs`](crates/reprove-halo2/examples/own_circuit.rs) is a complete program. Proving
 keys come from the halo2 fork in this repository. The interface may still change.
 
