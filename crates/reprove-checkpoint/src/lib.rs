@@ -279,6 +279,11 @@ fn parent(path: &Path) -> &Path {
         .unwrap_or(Path::new("."))
 }
 
+/// Writes a file so that a crash leaves it either complete or as it was.
+pub fn write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_atomic(path, &with_suffix(path, ".tmp."), bytes)
+}
+
 fn write_atomic(path: &Path, temporary_prefix: &Path, bytes: &[u8]) -> io::Result<()> {
     // Unique, so that two runs of the same job never write to one temporary file.
     let tmp = with_suffix(temporary_prefix, &unique());
