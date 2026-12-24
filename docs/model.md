@@ -47,5 +47,5 @@ sırada kesilirse ilerlemesini yeniden hesaplar. Model bunun proof'u bozmadığ�
 ayrı yollar kullanın.
 
 ```bash
-spec/check.sh tla2tools.jar   # TLA+ 1.8.0, Java gerekir
+spec/check.sh tla2tools.jar   # TLA+ 1.7.4, Java gerekir
 ```
