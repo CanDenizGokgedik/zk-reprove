@@ -39,7 +39,8 @@ repository.
 2. **The other places drew in a fixed order in the stock code.** They were reproducible in an
    uninterrupted run, but continuing from the middle of a phase would have required the internal
    state of the RNG. Now all of them are indexed by position: the prover draws only a 32-byte key
-   from the caller's RNG, at the start, and derives every mask from `(key, label, row)`. The test
+   from the caller's RNG, at the start, and derives every mask from that key, the assigned
+   values, a label and the row. The test
    `prover_draws_only_the_key` checks this.
 3. **`OsRng` outside the prover:** the use in `kzg/strategy.rs` belongs to batch verification, and
    the one in `ParamsKZG::new` to SRS generation. Neither affects the proof bytes.
@@ -62,6 +63,11 @@ and 20 were repeated, the absolute times changed but the difference was again 8-
 the difference at k = 20 is about 6 ms, while a Merkle proof of the same size takes about 32
 seconds. Computing the job key and the labels is not included.
 
+Since then the masks are also bound to the assigned values, which means hashing every advice column.
+Per column that took 0.34, 0.83, 3.17 and 11.46 ms at k = 14, 16, 18 and 20 with 8 threads (0.89, 3.30,
+13.06 and 52.09 ms with one). The Merkle circuit has three advice columns; at k = 18 that is about 10 ms
+of a 7 s proof. The example below measures this too.
+
 ```bash
 cargo run --release -p reprove-halo2 --example derivation_cost
 ```
@@ -75,6 +81,8 @@ differs from it in these points:
   `K = PRF(seed; pp, x, H(w))`, the circuit entered only `job_id`. Two different circuits with the
   same seed, x and w (or a new version of ReProve in which the labels mean something else) would
   have received the same K and used the same masks on different polynomials.
+- **Masks also depend on the assigned values.** Otherwise two runs of a job that assign different values
+  would share their masks ([security.md](security.md)).
 - **`circuit: u16` was added to the label.** `(phase, kind, column)` takes 48 bits; in a proof for
   several circuits, the same column of two circuits would have received the same mask. The remaining
   16 bits became the circuit index.

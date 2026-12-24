@@ -4,7 +4,10 @@
 #[path = "../examples/own_circuit.rs"]
 mod own_circuit;
 
-use halo2curves::bn256::Fr;
+use halo2curves::{
+    bn256::{Fr, G1Affine, G1},
+    group::GroupEncoding,
+};
 use own_circuit::{public_inputs, setup, witness, Factors};
 use reprove_halo2::prover::{params_digest, Error, Job, Multiopen};
 use reprove_rand::Seed;
@@ -109,6 +112,31 @@ fn job_that_computes_something_else_never_finishes() {
     // The first prover is not disturbed.
     let run = first.prove_resumable(&path, |_| {}).unwrap();
     assert!(run.proof == reference && run.computed == 0);
+}
+
+/// Without a checkpoint nothing notices that the two provers differ, and both proofs may become
+/// public. The masks must differ then: equal ones would cancel out between the proofs.
+#[test]
+fn different_values_get_different_masks() {
+    let (params, pk) = setup();
+    let digest = params_digest(&params);
+    let [a, b] = FACTORS.map(Fr::from);
+    let instances = [public_inputs([a, b])];
+    let (secret, seed) = (witness([a, b]), Seed::new([5; 32]));
+    // The first two columns hold the factors, so their sum is the same in both proofs, except
+    // for the masks. The proofs open with the commitments to these columns.
+    let [first, second] = [[a, b], [b, a]].map(|factors| {
+        let circuits = [Factors(Some(factors))];
+        let job = Job::new(&params, &digest, &pk, &circuits, &instances, &secret, &seed);
+        let proof = job.prove().unwrap();
+        assert!(job.verify(&proof));
+        let [a, b] = [0, 32].map(|at| {
+            let bytes: [u8; 32] = proof[at..at + 32].try_into().unwrap();
+            G1Affine::from_bytes(&bytes.into()).unwrap()
+        });
+        G1::from(a) + b
+    });
+    assert_ne!(first, second);
 }
 
 /// The same two provers side by side: whoever comes second to a commitment stops, so there is

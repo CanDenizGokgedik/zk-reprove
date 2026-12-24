@@ -71,7 +71,7 @@ Once the proof is stored safely, `discard_checkpoint` deletes all files of the j
 temporary files left by killed runs. It does not touch the files of another job on the same path.
 
 A tag that does not match shows that an earlier run of the same job committed to a different
-polynomial with the same masks. The job stops with `Error::Diverged` and the checkpoint is left as it
+polynomial, possibly with the same masks. The job stops with `Error::Diverged` and the checkpoint is left as it
 is ([security.md](security.md)).
 
 ## What is in the checkpoint file

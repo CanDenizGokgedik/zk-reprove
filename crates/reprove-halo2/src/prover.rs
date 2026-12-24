@@ -70,11 +70,11 @@ pub enum Error {
     Proof(ProofError),
     /// An existing checkpoint could not be read or moved aside.
     Checkpoint(io::Error),
-    /// Another run of this very job, earlier or at the same time, committed to something else at this commitment. Finishing
-    /// would hide two different polynomials behind the same masks, and publishing both proofs
-    /// would leak the witness. The checkpoint is left alone, so that every later run stops too:
-    /// start over with a new seed. The usual cause is a `witness` that does not determine
-    /// everything the circuit assigns.
+    /// Another run of this very job, earlier or at the same time, committed to something else at
+    /// this commitment. Finishing could hide two different polynomials behind the same masks, and
+    /// publishing both proofs could then leak the witness. The checkpoint is left alone, so that
+    /// every later run stops too: start over with a new seed. The usual cause is witness
+    /// generation that is not deterministic.
     Diverged { commitment: usize },
     /// The SRS is streamed from disk, and a file could not be read or is not the one that
     /// `ParamsKZG::enable_streaming` wrote. The checkpoint stays good: restore the files and
@@ -136,8 +136,8 @@ impl<'a, C: Circuit<Fr>> Job<'a, C> {
     ///
     /// `witness` stands for all secret inputs of all circuits, in an unambiguous encoding. It
     /// must determine every value the circuits assign, except what follows from the public inputs
-    /// and the challenges: two runs that assign different values for the same `witness` would use
-    /// the same masks for different polynomials. See `docs/security.md`.
+    /// and the challenges. Otherwise the job cannot be resumed and, if the circuits have several
+    /// advice phases, two proofs of it could leak the witness. See `docs/security.md`.
     pub fn new(
         params: &'a ParamsKZG<Bn256>,
         params_digest: &[u8; 32],

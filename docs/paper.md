@@ -58,19 +58,28 @@ ReProve gives one.
 ## 4. Position-indexed randomness
 
     K = PRF(seed; version, H(pp), H(vk), H(w), x)
-    r = ChaCha20(K', stream = label, block = index) mod p
+    M = PRF(K'; H(assigned values))
+    r = ChaCha20(M, stream = label, block = index) mod p
 
-K' is a key derived from K; no key is used with two algorithms. The label names the phase, the kind of value, the
+K' is a key derived from K; no key is used with two algorithms. The mask key M is renewed after each advice phase, over
+all values assigned so far, just before they are masked. The label names the phase, the kind of value, the
 circuit and the column. The index is the row. Any thread can compute any value at any time. Binding the verifying key
 and the scheme version into K keeps two circuits, or two versions of the software, from using the same masks for
 different polynomials.
 
-[security.md](security.md) argues that these proofs hide the witness as stock proofs do. The argument needs one property
-from the application: the hashed witness must determine everything the circuit assigns. If it does not, two runs of one
-job use the same masks on different polynomials. ReProve notices this when an authentic checkpoint disagrees with the
-run. It then stops and leaves the checkpoint as it is, so that every later run stops too. The file is compared again
-before each save, under a lock, so that of two contradicting runs at the same time only one finishes. None of this helps
-once the checkpoint is deleted, or if the runs use different paths.
+[security.md](security.md) argues that these proofs hide the witness as stock proofs do. The danger in any deterministic
+derivation is a job that does not compute the same thing twice, for example because witness generation iterates over a
+hash map. If the masks followed from the job's inputs alone, as in earlier versions of ReProve, they would cancel out
+between two such proofs; one of our tests detects this from public proofs. Binding M to the assigned values prevents it:
+different values get independent masks. The idea is that of deriving a nonce from the message, as in deterministic
+signatures.
+
+This covers circuits with a single advice phase. With several, the application must still ensure that a later phase is a
+function of the earlier ones, since the earlier columns would otherwise be opened at two points under one mask. Faults
+after the assignment are not covered either. As a safety net, ReProve stops when an authentic checkpoint disagrees with
+the run and leaves the checkpoint as it is, so that every later run stops too. The file is compared again before each
+save, under a lock, so that of two contradicting runs at the same time only one finishes. None of this helps once the
+checkpoint is deleted, or if the runs use different paths.
 
 ## 5. Checkpoints
 

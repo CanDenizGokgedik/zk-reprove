@@ -3,7 +3,8 @@
 //!
 //! Compares the ways of filling the vanishing argument's random polynomial, the only place that
 //! draws more than a few rows of values. Stock halo2 runs one ChaCha20 generator per thread,
-//! seeded in turn. Reports medians of 21 alternating runs.
+//! seeded in turn. The last column is the time to bind the masks to one advice column of the
+//! witness. Reports medians of 21 alternating runs.
 
 use halo2curves::{bn256::Fr, ff::Field};
 use rand_chacha::ChaCha20Rng;
@@ -31,6 +32,12 @@ fn indexed(out: &mut [Fr], chunk: usize) {
         .for_each(|(i, out)| source.fill(label, (i * chunk) as u64, out));
 }
 
+fn bind(values: &mut [Fr], _: usize) {
+    let mut source = RandomnessSource::from_key([7; 32]);
+    source.bind(&[&*values]);
+    black_box(&source);
+}
+
 fn main() {
     let mut ks: Vec<u32> = std::env::args()
         .skip(1)
@@ -40,7 +47,7 @@ fn main() {
         ks = vec![14, 16, 18, 20];
     }
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-    println!(" k  threads      stock    indexed  difference");
+    println!(" k  threads      stock    indexed  difference  bind a column");
     for k in ks {
         for threads in [1, cores] {
             let pool = rayon::ThreadPoolBuilder::new()
@@ -49,9 +56,9 @@ fn main() {
                 .expect("thread pool");
             let mut values = vec![Fr::ZERO; 1 << k];
             let chunk = values.len().div_ceil(threads);
-            let mut times = [Vec::new(), Vec::new()];
+            let mut times = [(); 3].map(|()| Vec::new());
             for _ in 0..RUNS {
-                for (fill, times) in [stock as fn(&mut [Fr], usize), indexed]
+                for (fill, times) in [stock as fn(&mut [Fr], usize), indexed, bind]
                     .iter()
                     .zip(&mut times)
                 {
@@ -61,12 +68,12 @@ fn main() {
                     black_box(&values);
                 }
             }
-            let [stock, indexed] = times.map(|mut t| {
+            let [stock, indexed, bind] = times.map(|mut t| {
                 t.sort_by(f64::total_cmp);
                 t[RUNS / 2]
             });
             println!(
-                "{k:2}  {threads:7}  {stock:6.2} ms  {indexed:6.2} ms  {:+9.1}%",
+                "{k:2}  {threads:7}  {stock:6.2} ms  {indexed:6.2} ms  {:+9.1}%  {bind:10.2} ms",
                 (indexed / stock - 1.0) * 100.0
             );
         }

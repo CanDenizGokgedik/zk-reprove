@@ -982,16 +982,38 @@
              transcript,
              advices,
              challenges,
-@@ -300,7 +309,7 @@
+@@ -300,8 +309,6 @@
          let params = self.params;
          let meta = &self.pk.vk.cs;
  
 -        let mut rng = &mut self.rng;
-+        let rand = &self.rand;
- 
+-
          let advices = &mut self.advices;
          let challenges = &mut self.challenges;
-@@ -367,7 +376,8 @@
+ 
+@@ -362,12 +369,30 @@
+             }
+         }
+ 
++        // Tie the masks to the values they hide. Rows that will be overwritten do not count.
++        let usable_rows = params.n() as usize - (meta.blinding_factors() + 1);
++        let assigned: Vec<&[_]> = witness
++            .iter()
++            .flat_map(|circuit| circuit.iter().enumerate())
++            .filter_map(|(i, column)| {
++                let column = column.as_ref()?;
++                Some(if meta.unblinded_advice_columns.contains(&i) {
++                    &column[..]
++                } else {
++                    &column[..usable_rows]
++                })
++            })
++            .collect();
++        self.rand.bind(&assigned);
++        let rand = &self.rand;
++
+         // commit_phase_fn fills advice columns (no defined as unblinded) with binding factors,
+         // adding to the transcript its blinded affine commitments.
          // Also sets advice_polys with the (blinding) updated advice columns and advice_blinds with
          // the blinding factor used for each advice column.
  
@@ -1001,7 +1023,7 @@
                                     witness: Vec<
              Option<Polynomial<Scheme::Scalar, LagrangeCoeff>>,
          >|
-@@ -380,9 +390,11 @@
+@@ -380,9 +405,11 @@
              // Add blinding factors to advice columns.
              for (column_index, advice_values) in column_indices.iter().zip(&mut advice_values) {
                  if !unblinded_advice.contains(column_index) {
@@ -1016,7 +1038,7 @@
                  } else {
                      #[cfg(feature = "sanity-checks")]
                      for cell in &advice_values[unusable_rows_start..] {
-@@ -398,7 +410,7 @@
+@@ -398,7 +425,7 @@
                      if unblinded_advice.contains(i) {
                          Blind::default()
                      } else {
@@ -1025,7 +1047,7 @@
                      }
                  })
                  .collect();
-@@ -435,8 +447,10 @@
+@@ -435,8 +462,10 @@
          // Update blindings for each advice column
          // [TRANSCRIPT-3]
  
@@ -1037,7 +1059,7 @@
                  advice,
                  witness
                      .into_iter()
-@@ -544,15 +558,70 @@
+@@ -544,15 +573,70 @@
          // h *only* via the disk-backed path (the in-core evaluate_h is skipped
          // entirely, so the prover's peak RSS reflects the out-of-core quotient). The
          // result is byte-identical, so the proof still verifies.
@@ -1117,7 +1139,7 @@
                      self.pk,
                      &advice_slices,
                      &instance_slices,
-@@ -565,98 +634,64 @@
+@@ -565,98 +649,64 @@
                      &shuffles_committed,
                      &permutations_committed,
                      tile,
@@ -1268,7 +1290,7 @@
  
          // 9. Compute x  --------------------------------------------------------------------------------
          // [TRANSCRIPT-15]
-@@ -761,7 +796,8 @@
+@@ -761,7 +811,8 @@
          Scheme::Scalar: WithSmallOrderMulGroup<3> + FromUniformBytes<64>,
      {
          let mut lookups_fn =
@@ -1278,7 +1300,7 @@
               advice: &AdviceSingle<Scheme::Curve, LagrangeCoeff>|
               -> Result<Vec<lookup::prover::Permuted<Scheme::Curve>>, Error> {
                  self.pk
-@@ -769,7 +805,8 @@
+@@ -769,7 +820,8 @@
                      .cs
                      .lookups
                      .iter()
@@ -1288,7 +1310,7 @@
                          lookup_commit_permuted(
                              &self.engine,
                              lookup,
-@@ -781,7 +818,9 @@
+@@ -781,7 +833,9 @@
                              &self.pk.fixed_values,
                              &instance.instance_values,
                              challenges,
@@ -1299,7 +1321,7 @@
                              self.transcript,
                          )
                      })
-@@ -791,9 +830,10 @@
+@@ -791,9 +845,10 @@
              .instances
              .iter()
              .zip(self.advices.iter())
@@ -1312,7 +1334,7 @@
              })
              .collect::<Result<Vec<_>, _>>()?;
  
-@@ -812,7 +852,8 @@
+@@ -812,7 +867,8 @@
              .instances
              .iter()
              .zip(self.advices.iter())
@@ -1322,7 +1344,7 @@
                  permutation_commit(
                      &self.engine,
                      &self.pk.vk.cs.permutation,
-@@ -824,7 +865,8 @@
+@@ -824,7 +880,8 @@
                      &instance.instance_values,
                      beta,
                      gamma,
@@ -1332,7 +1354,7 @@
                      self.transcript,
                  )
              })
-@@ -844,18 +886,22 @@
+@@ -844,18 +901,22 @@
          let lookups_committed: Vec<Vec<lookup::prover::Committed<Scheme::Curve>>> =
              permuted_lookups
                  .into_iter()
@@ -1358,7 +1380,7 @@
                                  self.transcript,
                              )
                          })
-@@ -878,14 +924,16 @@
+@@ -878,14 +939,16 @@
              .instances
              .iter()
              .zip(self.advices.iter())
@@ -1377,7 +1399,7 @@
                          shuffle_commit_product(
                              &self.engine,
                              shuffle,
-@@ -898,7 +946,9 @@
+@@ -898,7 +961,9 @@
                              &self.pk.fixed_values,
                              &instance.instance_values,
                              challenges,
@@ -1388,7 +1410,7 @@
                              self.transcript,
                          )
                      })
-@@ -910,12 +960,15 @@
+@@ -910,12 +975,15 @@
  
      fn gen_committed_vanishing(
          &mut self,
@@ -1406,7 +1428,7 @@
              self.transcript,
          )?;
          Ok(committed_vanishing)
-@@ -948,10 +1001,7 @@
+@@ -948,10 +1016,7 @@
      fn gen_constructed_vanishing(
          &mut self,
          vanishing: vanishing::prover::Committed<Scheme::Curve>,
@@ -1418,7 +1440,7 @@
      ) -> Result<vanishing::prover::Constructed<Scheme::Curve>, Error>
      where
          Scheme::Scalar: WithSmallOrderMulGroup<3> + FromUniformBytes<64>,
-@@ -960,8 +1010,8 @@
+@@ -960,8 +1025,8 @@
              &self.engine,
              self.params,
              &self.pk.vk.domain,
