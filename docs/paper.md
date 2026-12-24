@@ -122,8 +122,9 @@ a real process repeatedly. The result was always the reference proof. These test
 The numbers carry a few points of noise. At k = 20 a proof took 32 s, but the machine was swapping, so we do not draw
 conclusions from that run. See [resume.md](resume.md) for all measurements.
 
-Resuming before the quotient saves little, since only the multi-scalar multiplications are skipped. Small jobs may gain
-nothing from an early checkpoint.
+An interruption can save at most the share of the run that came before it. Before the quotient that share is 25-31%, and
+resuming saves 14-18% at k = 16 and 18: the multi-scalar multiplications are skipped, but witness generation and
+transforms are repeated. At k = 14 an early checkpoint saves nothing.
 
 **Randomness.** Filling the random polynomial, the only site that draws n values, takes 1-11% longer than in stock halo2.
 At k = 20 with 8 threads that is about 6 ms of a 32 s proof.
@@ -155,4 +156,5 @@ All entries come from the project's design notes and need to be read again befor
 
 Once randomness depends on position instead of order, resuming a zero-knowledge prover becomes repeating it. That
 removes the question of which old and new values may be mixed, at a cost of a few percent for larger circuits. The gain
-is substantial only from the quotient on; making earlier interruptions cheaper is the main open problem.
+is substantial only from the quotient on, where most of the run lies behind. What remains open is an independent review
+of the security argument, larger circuits, and other provers.
