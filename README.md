@@ -32,20 +32,19 @@ A checkpoint (about 1 KB here) is written after every commitment, and the quotie
 computed in independent parts, each kept in an encrypted file. A run that is killed at any
 point, even repeatedly and with a different thread count each time, ends with the reference proof.
 
-> These times predate the lower memory use, which made proofs about 10% slower at k = 14.
-
 Measured on a batched Merkle membership circuit (Poseidon with circomlib's parameters, depth 20;
 11, 46 and 186 memberships), 8 threads, Apple M1. Resume times are relative to a restart.
 
 | | k = 14 | k = 16 | k = 18 |
 |---|---|---|---|
-| Overhead of writing checkpoints | +28% | +12% | +8% |
-| Interrupted 33% into the run, before the quotient | 94% | 82% | 80% |
-| Interrupted about 45% into the run, 2 of 5 quotient parts saved | 82% | 71% | 69% |
-| Interrupted 60-65% into the run, quotient just finished | 63% | 54% | 51% |
-| Interrupted at the very end | 17% | 18% | 19% |
+| Overhead of writing checkpoints | +30% | +5% | +8% |
+| Interrupted 25-31% into the run, before the quotient | 105% | 82% | 86% |
+| Interrupted 40-45% into the run, 2 of 5 quotient parts saved | 82% | 67% | 87% |
+| Interrupted 63-69% into the run, quotient just finished | 58% | 46% | 52% |
+| Interrupted at the very end | 15% | 15% | 16% |
 
-Savings before the quotient are limited, because only the commitments are skipped there. See
+Savings before the quotient are limited, because only the commitments are skipped there; small
+jobs may gain nothing. Expect a few points of noise in these numbers. See
 [docs/resume.md](docs/resume.md) for the design, the tests and the limits.
 
 ## Roadmap
