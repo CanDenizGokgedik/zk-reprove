@@ -98,7 +98,10 @@ yakaladı.
 `scripts/kill_and_resume.sh` aynı denemeyi büyük boyutta yapar. k = 17'de her birkaç kayıtta bir öldürülen ve her seferinde
 başka thread sayısıyla sürdürülen iş, kesintisiz proof'la aynı dosyayı verdi (CI'da çalışmaz).
 
-`SIGKILL` süreç ölümünü dener, elektrik kesintisini değil. Ona karşı `fsync` kullanılıyor ama bu test edilmedi.
+`SIGKILL` süreç ölümünü dener. Elektrik kesintisinde diske inmemiş yazmalar da kaybolur. `scripts/power_loss.sh` bunu
+checkpoint'in durduğu dosya sistemini iş sürerken kapatarak taklit eder. CI'da ext4 ve XFS'te 18'er kesintinin hiçbirinde
+bildirilmiş bir kayıt kaybolmadı. `fsync` etkisizleştirildiğinde aynı deneme bütün kayıtları kaybetti. Veri güvende
+olmadan "yazdım" diyen diskler kapsam dışı.
 
 ## Maliyet ve kazanç
 

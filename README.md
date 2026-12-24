@@ -71,7 +71,17 @@ the overhead was measured later than the rest. See
 ## Using it with your own circuit
 
 `reprove_halo2::prover::Job` proves any halo2 circuit over BN254 (KZG, SHPLONK; for GWC
-openings use `Job::with_multiopen`):
+openings use `Job::with_multiopen`). Nothing is on crates.io; take all crates from this repository,
+including halo2 itself:
+
+```toml
+[dependencies]
+reprove-halo2 = { git = "https://github.com/CanDenizGokgedik/zk-reprove" }
+reprove-checkpoint = { git = "https://github.com/CanDenizGokgedik/zk-reprove" }
+reprove-seed = { git = "https://github.com/CanDenizGokgedik/zk-reprove" }
+halo2_proofs = { git = "https://github.com/CanDenizGokgedik/zk-reprove" }
+halo2curves = { version = "0.7.0", default-features = false }
+```
 
 ```rust
 let seed = reprove_seed::load("job.seed".as_ref())?;
@@ -104,6 +114,7 @@ cargo run --release -p reprove-halo2 --bin resume -- \
 ```
 
 `scripts/kill_and_resume.sh` kills a larger job again and again and compares the proofs.
+`scripts/power_loss.sh` (Linux, root) does so with simulated power cuts; CI runs it on ext4 and XFS.
 
 ## Layout
 
@@ -115,7 +126,7 @@ cargo run --release -p reprove-halo2 --bin resume -- \
 | `crates/reprove-halo2` | Library interface, resumable MSM engine, test and Merkle circuits, experiments |
 | `halo2` | PSE halo2 with snark-stream's streaming changes, plus the patch below |
 | `halo2-stream` | Streaming support from snark-stream, with checksums added |
-| `scripts` | Kill-and-resume check at a larger size |
+| `scripts` | Kill-and-resume check at a larger size, power loss check |
 | `spec` | TLA+ model of checkpoint and resume |
 | `patches` | The change ReProve makes to the halo2 fork |
 
