@@ -9,18 +9,58 @@
  
  [dev-dependencies]
  assert_matches = "1.5"
+--- a/halo2_backend/src/helpers.rs
++++ b/halo2_backend/src/helpers.rs
+@@ -1,8 +1,8 @@
+-use halo2_middleware::ff::PrimeField;
++use halo2_middleware::ff::{PrimeField, WithSmallOrderMulGroup};
+ use halo2curves::{serde::SerdeObject, CurveAffine};
+ use std::io;
+ 
+-use crate::poly::Polynomial;
++use crate::poly::{Coeff, EvaluationDomain, ExtendedLagrangeCoeff, Polynomial};
+ 
+ /// This enum specifies how various types are serialized and deserialized.
+ #[derive(Clone, Copy, Debug)]
+@@ -113,6 +113,35 @@
+     (0..len)
+         .map(|_| Polynomial::<F, B>::read(reader, format))
+         .collect::<io::Result<Vec<_>>>()
++}
++
++/// Reads past a vector of polynomials, holding one at a time.
++pub(crate) fn skip_polynomial_vec<R: io::Read, F: SerdePrimeField>(
++    reader: &mut R,
++    format: SerdeFormat,
++) -> io::Result<()> {
++    let mut len = [0u8; 4];
++    reader.read_exact(&mut len)?;
++    for _ in 0..u32::from_be_bytes(len) {
++        Polynomial::<F, ExtendedLagrangeCoeff>::read(reader, format)?;
++    }
++    Ok(())
++}
++
++/// Writes the values of polynomials over the extended domain, holding one at a time.
++pub(crate) fn write_extended_slice<W: io::Write, F: SerdePrimeField + WithSmallOrderMulGroup<3>>(
++    slice: &[Polynomial<F, Coeff>],
++    domain: &EvaluationDomain<F>,
++    writer: &mut W,
++    format: SerdeFormat,
++) -> io::Result<()> {
++    writer.write_all(&(slice.len() as u32).to_be_bytes())?;
++    for poly in slice {
++        domain
++            .coeff_to_extended(poly.clone())
++            .write(writer, format)?;
++    }
++    Ok(())
+ }
+ 
+ /// Writes a slice of polynomials to buffer
 --- a/halo2_backend/src/plonk/evaluation.rs
 +++ b/halo2_backend/src/plonk/evaluation.rs
-@@ -17,6 +17,8 @@
- use halo2_middleware::poly::Rotation;
- 
- use super::shuffle;
-+use crate::multicore::{IntoParallelRefIterator, ParallelIterator};
-+use std::borrow::Cow;
- 
- /// Return the index in the polynomial of size `isize` after rotation `rot`.
- fn get_rotation_idx(idx: usize, rot: i32, rot_scale: i32, isize: i32) -> usize {
-@@ -72,7 +74,12 @@
+@@ -72,7 +72,12 @@
  
      /// The window `[start - halo, start - halo + wl)` (mod `size`), wrapping at the
      /// boundary — exactly the range the in-RAM `win` closure builds.
@@ -34,7 +74,19 @@
          use std::os::unix::fs::FileExt;
          let mut out = Vec::with_capacity(wl);
          let mut cur = (start as i64 - halo as i64).rem_euclid(self.size as i64) as usize;
-@@ -426,7 +433,11 @@
+@@ -415,8 +420,9 @@
+         let rot_scale = 1i32 << (domain.extended_k() - domain.k());
+         let extended_omega = domain.get_extended_omega();
+         let one = C::ScalarExt::ONE;
+-        let fixed = &pk.fixed_cosets[..];
+-        let (l0, l_last, l_active_row) = (&pk.l0, &pk.l_last, &pk.l_active_row);
++        let key = pk.values_on(None);
++        let fixed = &key.fixed[..];
++        let (l0, l_last, l_active_row) = (&key.l0, &key.l_last, &key.l_active_row);
+         let p = &pk.vk.cs.permutation;
+ 
+         // Halo must cover every rotation any term queries: the gates' own, the
+@@ -426,7 +432,11 @@
          let has_shuffle = shuffles.iter().any(|s| !s.is_empty());
          let has_lookup = lookups.iter().any(|l| !l.is_empty());
          let blinding_factors = pk.vk.cs.blinding_factors();
@@ -47,7 +99,7 @@
          let shuffle_rot = if has_shuffle {
              self.shuffles
                  .iter()
-@@ -465,11 +476,19 @@
+@@ -465,11 +475,19 @@
  
          let advice: Vec<Vec<Polynomial<C::ScalarExt, ExtendedLagrangeCoeff>>> = advice_polys
              .iter()
@@ -69,22 +121,16 @@
              .collect();
  
          // Window `[s - halo, s + wl - halo)` (mod size) of one coset.
-@@ -559,8 +578,12 @@
-                     let l_last_w = win(l_last, s, wl);
+@@ -560,7 +578,7 @@
                      let l_active_w = win(l_active_row, s, wl);
                      let ppc_w: Vec<_> = ppc.iter().map(|c| win(c, s, wl)).collect();
--                    let perm_cosets_w: Vec<_> =
+                     let perm_cosets_w: Vec<_> =
 -                        pk.permutation.cosets.iter().map(|c| win(c, s, wl)).collect();
-+                    let perm_cosets_w: Vec<_> = pk
-+                        .permutation
-+                        .cosets
-+                        .iter()
-+                        .map(|c| win(c, s, wl))
-+                        .collect();
++                        key.permutation.iter().map(|c| win(c, s, wl)).collect();
                      let first = ppc_w.first().unwrap();
                      let last = ppc_w.last().unwrap();
  
-@@ -574,8 +597,7 @@
+@@ -574,8 +592,7 @@
                          let mut value = values[s + i];
  
                          value = value * y + ((one - first[idx]) * l0_w[idx]);
@@ -94,7 +140,7 @@
                          for set_idx in 1..sets.len() {
                              value = value * y
                                  + ((ppc_w[set_idx][idx] - ppc_w[set_idx - 1][r_last]) * l0_w[idx]);
-@@ -651,15 +673,13 @@
+@@ -651,15 +668,13 @@
                          // l_0(X) * (1 - z(X)) = 0
                          value = value * y + ((one - prod_w[idx]) * l0_w[idx]);
                          // l_last(X) * (z(X)^2 - z(X)) = 0
@@ -113,7 +159,7 @@
                                  - prod_w[idx] * table_value)
                                  * l_active_w[idx]);
                          // l_0(X) * (a'(X) - s'(X)) = 0
-@@ -718,9 +738,9 @@
+@@ -718,9 +733,9 @@
                          let r_next = get_rotation_idx(idx, 1, rot_scale, wl as i32);
                          let mut value = values[s + i];
                          value = value * y + ((one - prod_w[idx]) * l0_w[idx]);
@@ -125,7 +171,30 @@
                              + l_active_w[idx]
                                  * (prod_w[r_next] * shuffle_value - prod_w[idx] * input_value);
                          values[s + i] = value;
-@@ -775,7 +795,11 @@
+@@ -739,9 +754,8 @@
+     /// `values` accumulator is streamed to disk a tile at a time. So in-core
+     /// `evaluate_h` holds every fresh coset *plus* the whole accumulator resident at
+     /// once (≈ `n_cosets · 2^extended_k`), whereas this holds at most one coset during
+-    /// the spill phase and `O(tile)` during the evaluation. The proving-key cosets
+-    /// (`fixed_cosets`, `l0/l_last/l_active`, `permutation.cosets`) are read from the
+-    /// already-resident `pk` — they are the shared baseline, not a fresh allocation.
++    /// the spill phase and `O(tile)` during the evaluation. The proving key's
++    /// own cosets are computed here over the whole extended domain and stay resident.
+     /// Byte-for-byte identical to `evaluate_h`; scratch lives under `dir`.
+     #[allow(clippy::too_many_arguments)]
+     pub(in crate::plonk) fn evaluate_h_ooc_disk(
+@@ -767,15 +781,20 @@
+         let rot_scale = 1i32 << (domain.extended_k() - domain.k());
+         let extended_omega = domain.get_extended_omega();
+         let one = C::ScalarExt::ONE;
+-        let fixed = &pk.fixed_cosets[..];
+-        let (l0, l_last, l_active_row) = (&pk.l0, &pk.l_last, &pk.l_active_row);
++        let key = pk.values_on(None);
++        let fixed = &key.fixed[..];
++        let (l0, l_last, l_active_row) = (&key.l0, &key.l_last, &key.l_active_row);
+         let p = &pk.vk.cs.permutation;
+ 
+         let has_perm = permutations.iter().any(|perm| !perm.sets.is_empty());
          let has_shuffle = shuffles.iter().any(|s| !s.is_empty());
          let has_lookup = lookups.iter().any(|l| !l.is_empty());
          let blinding_factors = pk.vk.cs.blinding_factors();
@@ -138,7 +207,7 @@
          let shuffle_rot = if has_shuffle {
              self.shuffles
                  .iter()
-@@ -890,7 +914,10 @@
+@@ -890,7 +909,10 @@
                  .enumerate()
                  .map(|(n, sh)| {
                      let path = dir.join(format!("ss_h_shp_{ii}_{n}.bin"));
@@ -150,7 +219,7 @@
                  })
                  .collect::<std::io::Result<_>>()?;
              #[allow(clippy::type_complexity)]
-@@ -902,9 +929,22 @@
+@@ -902,9 +924,22 @@
                      let pin = dir.join(format!("ss_h_lki_{ii}_{n}.bin"));
                      let pta = dir.join(format!("ss_h_lkt_{ii}_{n}.bin"));
                      Ok((
@@ -176,7 +245,7 @@
                      ))
                  })
                  .collect::<std::io::Result<_>>()?;
-@@ -916,7 +956,9 @@
+@@ -916,7 +951,9 @@
                      let path = dir.join(format!("ss_h_ppc_{ii}_{n}.bin"));
                      ReprCoset::create(
                          &path,
@@ -187,7 +256,7 @@
                      )
                  })
                  .collect::<std::io::Result<_>>()?;
-@@ -932,10 +974,14 @@
+@@ -932,10 +969,14 @@
                  let mut tv = vec![C::ScalarExt::ZERO; len];
  
                  let fixed_w: Vec<_> = fixed.iter().map(|c| win(c, s, wl)).collect();
@@ -206,28 +275,23 @@
  
                  // Custom gates.
                  let mut eval_data = self.custom_gates.instance();
-@@ -963,10 +1009,16 @@
+@@ -963,10 +1004,12 @@
                      let l0_w = win(l0, s, wl);
                      let l_last_w = win(l_last, s, wl);
                      let l_active_w = win(l_active_row, s, wl);
 -                    let ppc_w: Vec<_> =
 -                        ppc_d.iter().map(|c| dwin(c, s, wl)).collect::<std::io::Result<_>>()?;
--                    let perm_cosets_w: Vec<_> =
--                        pk.permutation.cosets.iter().map(|c| win(c, s, wl)).collect();
 +                    let ppc_w: Vec<_> = ppc_d
 +                        .iter()
 +                        .map(|c| dwin(c, s, wl))
 +                        .collect::<std::io::Result<_>>()?;
-+                    let perm_cosets_w: Vec<_> = pk
-+                        .permutation
-+                        .cosets
-+                        .iter()
-+                        .map(|c| win(c, s, wl))
-+                        .collect();
+                     let perm_cosets_w: Vec<_> =
+-                        pk.permutation.cosets.iter().map(|c| win(c, s, wl)).collect();
++                        key.permutation.iter().map(|c| win(c, s, wl)).collect();
                      let first = ppc_w.first().unwrap();
                      let last = ppc_w.last().unwrap();
  
-@@ -1048,9 +1100,9 @@
+@@ -1048,9 +1091,9 @@
                          let a_minus_s = pin_w[idx] - ptab_w[idx];
                          let mut value = tv[i];
                          value = value * y + ((one - prod_w[idx]) * l0_w[idx]);
@@ -239,7 +303,7 @@
                              + ((prod_w[r_next] * (pin_w[idx] + beta) * (ptab_w[idx] + gamma)
                                  - prod_w[idx] * table_value)
                                  * l_active_w[idx]);
-@@ -1106,9 +1158,9 @@
+@@ -1106,9 +1149,9 @@
                          let r_next = get_rotation_idx(idx, 1, rot_scale, wl as i32);
                          let mut value = tv[i];
                          value = value * y + ((one - prod_w[idx]) * l0_w[idx]);
@@ -251,7 +315,7 @@
                              + l_active_w[idx]
                                  * (prod_w[r_next] * shuffle_value - prod_w[idx] * input_value);
                          tv[i] = value;
-@@ -1177,39 +1229,143 @@
+@@ -1177,39 +1220,121 @@
          shuffles: &[Vec<shuffle::prover::Committed<C>>],
          permutations: &[permutation::prover::Committed<C>],
      ) -> Polynomial<C::ScalarExt, ExtendedLagrangeCoeff> {
@@ -352,32 +416,10 @@
 -        let l_last = &pk.l_last;
 -        let l_active_row = &pk.l_active_row;
 +
-+        // Restrict what the proving key holds over the extended domain to those points.
-+        type Extended<F> = Polynomial<F, ExtendedLagrangeCoeff>;
-+        let restrict = |poly: &Extended<C::ScalarExt>, part: usize| Polynomial {
-+            values: poly[part..]
-+                .iter()
-+                .step_by(domain.num_parts())
-+                .copied()
-+                .collect(),
-+            _marker: std::marker::PhantomData,
-+        };
-+        let restrict_one = |poly| match part {
-+            None => Cow::Borrowed(poly),
-+            Some(part) => Cow::Owned(restrict(poly, part)),
-+        };
-+        let restrict_all = |polys| match part {
-+            None => Cow::Borrowed(polys),
-+            Some(part) => {
-+                let polys: &[Extended<C::ScalarExt>] = polys;
-+                Cow::Owned(polys.par_iter().map(|poly| restrict(poly, part)).collect())
-+            }
-+        };
-+        let fixed = &*restrict_all(&pk.fixed_cosets[..]);
-+        let permutation_cosets = &*restrict_all(&pk.permutation.cosets[..]);
-+        let l0 = &*restrict_one(&pk.l0);
-+        let l_last = &*restrict_one(&pk.l_last);
-+        let l_active_row = &*restrict_one(&pk.l_active_row);
++        let key = pk.values_on(part);
++        let fixed = &key.fixed[..];
++        let permutation_cosets = &key.permutation[..];
++        let (l0, l_last, l_active_row) = (&key.l0, &key.l_last, &key.l_active_row);
 +        let to_points = |poly: &Polynomial<C::ScalarExt, Coeff>| match part {
 +            None => domain.coeff_to_extended(poly.clone()),
 +            Some(part) => domain.coeff_to_part(poly.clone(), part),
@@ -415,7 +457,7 @@
  
          if std::env::var("SS_RSS_TRACE").is_ok() {
              eprintln!(
-@@ -1268,7 +1424,7 @@
+@@ -1268,7 +1393,7 @@
                      Polynomial<C::ScalarExt, ExtendedLagrangeCoeff>,
                  > = sets
                      .iter()
@@ -424,7 +466,7 @@
                      .collect();
  
                  let first_set_permutation_product_coset =
-@@ -1277,7 +1433,7 @@
+@@ -1277,7 +1402,7 @@
  
                  // Permutation constraints
                  parallelize(&mut values, |values, start| {
@@ -433,7 +475,7 @@
                      for (i, value) in values.iter_mut().enumerate() {
                          let idx = start + i;
                          let r_next = get_rotation_idx(idx, 1, rot_scale, isize);
-@@ -1314,7 +1470,7 @@
+@@ -1314,7 +1439,7 @@
                              permutation_product_cosets
                                  .iter()
                                  .zip(p.columns.chunks(chunk_len))
@@ -442,7 +484,7 @@
                          {
                              let mut left = permutation_product_coset[r_next];
                              for (values, permutation) in columns
-@@ -1341,7 +1497,7 @@
+@@ -1341,7 +1466,7 @@
  
                              *value = *value * y + ((left - right) * l_active_row[idx]);
                          }
@@ -451,7 +493,7 @@
                      }
                  });
              }
-@@ -1351,15 +1507,9 @@
+@@ -1351,15 +1476,9 @@
                  // Polynomials required for this lookup.
                  // Calculated here so these only have to be kept in memory for the short time
                  // they are actually needed.
@@ -470,7 +512,7 @@
  
                  // Lookup constraints
                  parallelize(&mut values, |values, start| {
-@@ -1423,7 +1573,7 @@
+@@ -1423,7 +1542,7 @@
  
              // Shuffle constraints
              for (n, shuffle) in shuffles.iter().enumerate() {
@@ -479,6 +521,75 @@
  
                  // Shuffle constraints
                  parallelize(&mut values, |values, start| {
+--- a/halo2_backend/src/plonk/keygen.rs
++++ b/halo2_backend/src/plonk/keygen.rs
+@@ -10,7 +10,7 @@
+ 
+ use super::{evaluation::Evaluator, permutation, Polynomial, ProvingKey, VerifyingKey};
+ use crate::{
+-    arithmetic::{parallelize, CurveAffine},
++    arithmetic::CurveAffine,
+     plonk::circuit::{
+         ConstraintSystemBack, ExpressionBack, GateBack, LookupArgumentBack, QueryBack,
+         ShuffleArgumentBack, VarBack,
+@@ -117,11 +117,6 @@
+         })
+         .collect();
+ 
+-    let fixed_cosets = fixed_polys
+-        .iter()
+-        .map(|poly| vk.domain.coeff_to_extended(poly.clone()))
+-        .collect();
+-
+     let fixed_values = circuit
+         .preprocessing
+         .fixed
+@@ -130,32 +125,6 @@
+         .map(Polynomial::new_lagrange_from_vec)
+         .collect();
+ 
+-    let l0 = vk.domain.lagrange_extended(0usize);
+-
+-    // Compute l_blind(X) which evaluates to 1 for each blinding factor row
+-    // and 0 otherwise over the domain.
+-    let mut l_blind = vk.domain.empty_lagrange();
+-    for evaluation in l_blind[..].iter_mut().rev().take(vk.cs.blinding_factors()) {
+-        *evaluation = C::Scalar::ONE;
+-    }
+-    let l_blind = vk.domain.lagrange_to_coeff(l_blind);
+-    let l_blind = vk.domain.coeff_to_extended(l_blind);
+-
+-    // Compute l_last(X) which evaluates to 1 on the first inactive row (just
+-    // before the blinding factors) and 0 otherwise over the domain
+-    let idx = params.n() as usize - vk.cs.blinding_factors() - 1;
+-    let l_last = vk.domain.lagrange_extended(idx);
+-
+-    // Compute l_active_row(X)
+-    let one = C::Scalar::ONE;
+-    let mut l_active_row = vk.domain.empty_extended();
+-    parallelize(&mut l_active_row, |values, start| {
+-        for (i, value) in values.iter_mut().enumerate() {
+-            let idx = i + start;
+-            *value = one - (l_last[idx] + l_blind[idx]);
+-        }
+-    });
+-
+     // Compute the optimized evaluation data structure
+     let ev = Evaluator::new(&vk.cs);
+ 
+@@ -169,12 +138,8 @@
+ 
+     Ok(ProvingKey {
+         vk,
+-        l0,
+-        l_last,
+-        l_active_row,
+         fixed_values,
+         fixed_polys,
+-        fixed_cosets,
+         permutation: permutation_pk,
+         ev,
+     })
 --- a/halo2_backend/src/plonk/lookup/prover.rs
 +++ b/halo2_backend/src/plonk/lookup/prover.rs
 @@ -15,10 +15,10 @@
@@ -653,6 +764,30 @@
      assert_eq!(permuted_input_expression.len(), params.n() as usize);
      assert_eq!(permuted_table_coeffs.len(), params.n() as usize);
  
+--- a/halo2_backend/src/plonk/permutation/keygen.rs
++++ b/halo2_backend/src/plonk/permutation/keygen.rs
+@@ -194,21 +194,9 @@
+         });
+     }
+ 
+-    let mut cosets = vec![domain.empty_extended(); p.columns.len()];
+-    {
+-        parallelize(&mut cosets, |o, start| {
+-            for (x, coset) in o.iter_mut().enumerate() {
+-                let i = start + x;
+-                let poly = polys[i].clone();
+-                *coset = domain.coeff_to_extended(poly);
+-            }
+-        });
+-    }
+-
+     ProvingKey {
+         permutations,
+         polys,
+-        cosets,
+     }
+ }
+ 
 --- a/halo2_backend/src/plonk/permutation/prover.rs
 +++ b/halo2_backend/src/plonk/permutation/prover.rs
 @@ -2,9 +2,12 @@
@@ -731,6 +866,73 @@
  
          let permutation_product_commitment = params
              .commit_lagrange(&engine.msm_backend, &z, blind)
+--- a/halo2_backend/src/plonk/permutation.rs
++++ b/halo2_backend/src/plonk/permutation.rs
+@@ -3,8 +3,11 @@
+ use crate::helpers::{SerdeCurveAffine, SerdeFormat, SerdePrimeField};
+ use crate::{
+     arithmetic::CurveAffine,
+-    helpers::{polynomial_slice_byte_length, read_polynomial_vec, write_polynomial_slice},
+-    poly::{Coeff, ExtendedLagrangeCoeff, LagrangeCoeff, Polynomial},
++    helpers::{
++        polynomial_slice_byte_length, read_polynomial_vec, skip_polynomial_vec,
++        write_extended_slice, write_polynomial_slice,
++    },
++    poly::{Coeff, EvaluationDomain, LagrangeCoeff, Polynomial},
+ };
+ pub use halo2_middleware::permutation::ArgumentMid;
+ 
+@@ -62,8 +65,7 @@
+ #[derive(Clone, Debug)]
+ pub(crate) struct ProvingKey<C: CurveAffine> {
+     permutations: Vec<Polynomial<C::Scalar, LagrangeCoeff>>,
+-    polys: Vec<Polynomial<C::Scalar, Coeff>>,
+-    pub(super) cosets: Vec<Polynomial<C::Scalar, ExtendedLagrangeCoeff>>,
++    pub(super) polys: Vec<Polynomial<C::Scalar, Coeff>>,
+ }
+ 
+ impl<C: SerdeCurveAffine> ProvingKey<C>
+@@ -74,32 +76,34 @@
+     pub(super) fn read<R: io::Read>(reader: &mut R, format: SerdeFormat) -> io::Result<Self> {
+         let permutations = read_polynomial_vec(reader, format)?;
+         let polys = read_polynomial_vec(reader, format)?;
+-        let cosets = read_polynomial_vec(reader, format)?;
++        skip_polynomial_vec::<_, C::Scalar>(reader, format)?;
+         Ok(ProvingKey {
+             permutations,
+             polys,
+-            cosets,
+         })
+     }
+ 
+     /// Writes proving key for a single permutation argument to buffer using `Polynomial::write`.  
+     pub(super) fn write<W: io::Write>(
+         &self,
++        domain: &EvaluationDomain<C::Scalar>,
+         writer: &mut W,
+         format: SerdeFormat,
+     ) -> io::Result<()> {
+         write_polynomial_slice(&self.permutations, writer, format)?;
+         write_polynomial_slice(&self.polys, writer, format)?;
+-        write_polynomial_slice(&self.cosets, writer, format)?;
++        write_extended_slice(&self.polys, domain, writer, format)?;
+         Ok(())
+     }
+ }
+ 
+ impl<C: CurveAffine> ProvingKey<C> {
+-    /// Gets the total number of bytes in the serialization of `self`
+-    pub(super) fn bytes_length(&self) -> usize {
++    /// Gets the total number of bytes in the serialization of `self`, given the size of a
++    /// polynomial's values over the extended domain.
++    pub(super) fn bytes_length(&self, extended_len: usize) -> usize {
+         polynomial_slice_byte_length(&self.permutations)
+             + polynomial_slice_byte_length(&self.polys)
+-            + polynomial_slice_byte_length(&self.cosets)
++            + 4
++            + self.polys.len() * (4 + extended_len)
+     }
+ }
 --- a/halo2_backend/src/plonk/prover.rs
 +++ b/halo2_backend/src/plonk/prover.rs
 @@ -3,6 +3,7 @@
@@ -1450,6 +1652,190 @@
              .collect();
  
          // Compute commitments to each h(X) piece
+--- a/halo2_backend/src/plonk.rs
++++ b/halo2_backend/src/plonk.rs
+@@ -6,13 +6,14 @@
+ //! [plonk]: https://eprint.iacr.org/2019/953
+ 
+ use blake2b_simd::Params as Blake2bParams;
+-use group::ff::{Field, FromUniformBytes, PrimeField};
++use group::ff::{Field, FromUniformBytes, PrimeField, WithSmallOrderMulGroup};
+ 
+-use crate::arithmetic::CurveAffine;
++use crate::arithmetic::{parallelize, CurveAffine};
+ use crate::helpers::{
+-    polynomial_slice_byte_length, read_polynomial_vec, write_polynomial_slice, SerdeCurveAffine,
+-    SerdeFormat, SerdePrimeField,
++    polynomial_slice_byte_length, read_polynomial_vec, skip_polynomial_vec, write_extended_slice,
++    write_polynomial_slice, SerdeCurveAffine, SerdeFormat, SerdePrimeField,
+ };
++use crate::multicore::{IntoParallelRefIterator, ParallelIterator};
+ use crate::plonk::circuit::PinnedConstraintSystem;
+ use crate::poly::{
+     Coeff, EvaluationDomain, ExtendedLagrangeCoeff, LagrangeCoeff, PinnedEvaluationDomain,
+@@ -267,16 +268,86 @@
+ #[derive(Clone, Debug)]
+ pub struct ProvingKey<C: CurveAffine> {
+     vk: VerifyingKey<C>,
+-    l0: Polynomial<C::Scalar, ExtendedLagrangeCoeff>,
+-    l_last: Polynomial<C::Scalar, ExtendedLagrangeCoeff>,
+-    l_active_row: Polynomial<C::Scalar, ExtendedLagrangeCoeff>,
+     fixed_values: Vec<Polynomial<C::Scalar, LagrangeCoeff>>,
+     fixed_polys: Vec<Polynomial<C::Scalar, Coeff>>,
+-    fixed_cosets: Vec<Polynomial<C::Scalar, ExtendedLagrangeCoeff>>,
+     permutation: permutation::ProvingKey<C>,
+     ev: Evaluator<C>,
+ }
+ 
++/// The polynomials of a [`ProvingKey`] that the quotient needs, evaluated at a set of points.
++///
++/// Over the whole extended domain these would dominate the size of the key, so they are
++/// computed from the coefficients when needed instead of being kept.
++pub(crate) struct KeyValues<F: Field> {
++    pub(crate) fixed: Vec<Polynomial<F, ExtendedLagrangeCoeff>>,
++    pub(crate) permutation: Vec<Polynomial<F, ExtendedLagrangeCoeff>>,
++    /// 1 on the first row, 0 on the others.
++    pub(crate) l0: Polynomial<F, ExtendedLagrangeCoeff>,
++    /// 1 on the last row before the blinding rows, 0 on the others.
++    pub(crate) l_last: Polynomial<F, ExtendedLagrangeCoeff>,
++    /// 1 on every row before that one, 0 on the others.
++    pub(crate) l_active_row: Polynomial<F, ExtendedLagrangeCoeff>,
++}
++
++impl<C: CurveAffine> ProvingKey<C> {
++    /// Evaluates the key's polynomials in one coset of the extended domain (see
++    /// [`EvaluationDomain::num_parts`]), or over all of it.
++    pub(crate) fn values_on(&self, part: Option<usize>) -> KeyValues<C::Scalar> {
++        let evaluate = |poly| evaluate_on(&self.vk.domain, part, poly);
++        let [l0, l_last, l_active_row] = self.row_values_on(part);
++        KeyValues {
++            fixed: self.fixed_polys.par_iter().map(evaluate).collect(),
++            permutation: self.permutation.polys.par_iter().map(evaluate).collect(),
++            l0,
++            l_last,
++            l_active_row,
++        }
++    }
++
++    /// `l0`, `l_last` and `l_active_row` of [`KeyValues`].
++    fn row_values_on(
++        &self,
++        part: Option<usize>,
++    ) -> [Polynomial<C::Scalar, ExtendedLagrangeCoeff>; 3] {
++        let domain = &self.vk.domain;
++        let one = C::Scalar::ONE;
++        let n = 1 << domain.k();
++        let last = n - self.vk.cs.blinding_factors() - 1;
++
++        // All coefficients of the first Lagrange polynomial are 1/n.
++        let n_inv = C::Scalar::from(n as u64).invert().unwrap();
++        let l0 = evaluate_on(domain, part, &domain.coeff_from_vec(vec![n_inv; n]));
++
++        // The others are rotations of it: l_i(X) = l_0(omega^-i X).
++        let size = l0.len();
++        let l = |i: usize, idx: usize| l0[(idx + size - i * (size / n)) % size];
++        let values_of = |f: &(dyn Fn(usize) -> C::Scalar + Sync)| {
++            let mut values = l0.clone();
++            parallelize(&mut values, |values, start| {
++                for (i, value) in values.iter_mut().enumerate() {
++                    *value = f(start + i);
++                }
++            });
++            values
++        };
++        let l_last = values_of(&|idx| l(last, idx));
++        let l_active_row = values_of(&|idx| (last..n).fold(one, |acc, i| acc - l(i, idx)));
++        [l0, l_last, l_active_row]
++    }
++}
++
++/// Values of a polynomial in one coset of the extended domain, or over all of it.
++fn evaluate_on<F: WithSmallOrderMulGroup<3>>(
++    domain: &EvaluationDomain<F>,
++    part: Option<usize>,
++    poly: &Polynomial<F, Coeff>,
++) -> Polynomial<F, ExtendedLagrangeCoeff> {
++    match part {
++        None => domain.coeff_to_extended(poly.clone()),
++        Some(part) => domain.coeff_to_part(poly.clone(), part),
++    }
++}
++
+ impl<C: CurveAffine> ProvingKey<C>
+ where
+     C::Scalar: FromUniformBytes<64>,
+@@ -292,13 +363,15 @@
+         C: SerdeCurveAffine,
+     {
+         let scalar_len = C::Scalar::default().to_repr().as_ref().len();
++        let extended_len = scalar_len * self.vk.domain.extended_len();
+         self.vk.bytes_length(format)
+             + 12 // bytes used for encoding the length(u32) of "l0", "l_last" & "l_active_row" polys
+-            + scalar_len * (self.l0.len() + self.l_last.len() + self.l_active_row.len())
++            + 3 * extended_len
+             + polynomial_slice_byte_length(&self.fixed_values)
+             + polynomial_slice_byte_length(&self.fixed_polys)
+-            + polynomial_slice_byte_length(&self.fixed_cosets)
+-            + self.permutation.bytes_length()
++            + 4
++            + self.fixed_polys.len() * (4 + extended_len)
++            + self.permutation.bytes_length(extended_len)
+     }
+ }
+ 
+@@ -316,15 +389,19 @@
+     /// Writes a field element into raw bytes in its internal Montgomery representation,
+     /// WITHOUT performing the expensive Montgomery reduction.
+     /// Does so by first writing the verifying key and then serializing the rest of the data (in the form of field polynomials)
++    ///
++    /// The format is that of upstream halo2, which includes values over the extended domain.
++    /// They are not kept in memory, so they are computed here.
+     pub fn write<W: io::Write>(&self, writer: &mut W, format: SerdeFormat) -> io::Result<()> {
+         self.vk.write(writer, format)?;
+-        self.l0.write(writer, format)?;
+-        self.l_last.write(writer, format)?;
+-        self.l_active_row.write(writer, format)?;
++        let domain = &self.vk.domain;
++        for values in self.row_values_on(None) {
++            values.write(writer, format)?;
++        }
+         write_polynomial_slice(&self.fixed_values, writer, format)?;
+         write_polynomial_slice(&self.fixed_polys, writer, format)?;
+-        write_polynomial_slice(&self.fixed_cosets, writer, format)?;
+-        self.permutation.write(writer, format)?;
++        write_extended_slice(&self.fixed_polys, domain, writer, format)?;
++        self.permutation.write(domain, writer, format)?;
+         Ok(())
+     }
+ 
+@@ -345,22 +422,19 @@
+         cs: ConstraintSystemBack<C::Scalar>,
+     ) -> io::Result<Self> {
+         let vk = VerifyingKey::<C>::read::<R>(reader, format, cs)?;
+-        let l0 = Polynomial::read(reader, format)?;
+-        let l_last = Polynomial::read(reader, format)?;
+-        let l_active_row = Polynomial::read(reader, format)?;
++        // Values over the extended domain follow from the rest of the key: skip them.
++        for _ in 0..3 {
++            Polynomial::<C::Scalar, ExtendedLagrangeCoeff>::read(reader, format)?;
++        }
+         let fixed_values = read_polynomial_vec(reader, format)?;
+         let fixed_polys = read_polynomial_vec(reader, format)?;
+-        let fixed_cosets = read_polynomial_vec(reader, format)?;
++        skip_polynomial_vec::<_, C::Scalar>(reader, format)?;
+         let permutation = permutation::ProvingKey::read(reader, format)?;
+         let ev = Evaluator::new(vk.cs());
+         Ok(Self {
+             vk,
+-            l0,
+-            l_last,
+-            l_active_row,
+             fixed_values,
+             fixed_polys,
+-            fixed_cosets,
+             permutation,
+             ev,
+         })
 --- a/halo2_backend/src/poly/domain.rs
 +++ b/halo2_backend/src/poly/domain.rs
 @@ -1,7 +1,7 @@

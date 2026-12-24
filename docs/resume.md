@@ -78,6 +78,9 @@ E1 ve E2 ayrıca Merkle devresinde k = 11'de denendi ve aynı sonucu verdi.
 
 ## Maliyet ve kazanç
 
+> Süreler, proving key'in genişletilmiş değerleri bellekte tuttuğu önceki sürüme ait (`a10fd3e`). Bu değerler artık
+> parça başına üretiliyor; proof k = 14'te yaklaşık %10 uzadı ([memory.md](memory.md)).
+
 Apple M1, 8 thread, üç çalıştırmanın ortancası. "Devam" yüzdeleri checkpoint'siz baştan başlamaya göredir.
 Parantez içindeki değer, kesintinin sürenin yaklaşık yüzde kaçında olduğudur.
 
@@ -159,8 +162,8 @@ cargo run --release -p reprove-halo2 --example resume_cost merkle 14 16 18
 
 ## Sınırlar
 
-- Streaming SRS yalnızca küçük devrelerde (testler k = 8 ve 11, süre ölçümü k = 14 ve 16) denendi; bellek
-  kazancı yalnızca %3-5 ([memory.md](memory.md)).
+- Streaming SRS yalnızca küçük devrelerde (testler k = 8 ve 11, süre ölçümü k = 14 ve 16) denendi; Merkle
+  devresinde tepe belleği yalnızca %7-8 azaltıyor ([memory.md](memory.md)).
 - SRS dosyalarının içeriği denetlenmiyor. Bozuk bir dosyayla hesaplanan commitment checkpoint'e de girer ve etiketi
   tutar; çıkan proof doğrulanmaz. Böyle bir durumda checkpoint silinip iş baştan başlatılmalı.
 - snark-stream'in `SS_OOC_REPLACE` quotient yolu kullanılırsa quotient parçaları saklanmaz ve ara değerler diske

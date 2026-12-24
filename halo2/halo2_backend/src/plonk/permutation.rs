@@ -3,8 +3,11 @@
 use crate::helpers::{SerdeCurveAffine, SerdeFormat, SerdePrimeField};
 use crate::{
     arithmetic::CurveAffine,
-    helpers::{polynomial_slice_byte_length, read_polynomial_vec, write_polynomial_slice},
-    poly::{Coeff, ExtendedLagrangeCoeff, LagrangeCoeff, Polynomial},
+    helpers::{
+        polynomial_slice_byte_length, read_polynomial_vec, skip_polynomial_vec,
+        write_extended_slice, write_polynomial_slice,
+    },
+    poly::{Coeff, EvaluationDomain, LagrangeCoeff, Polynomial},
 };
 pub use halo2_middleware::permutation::ArgumentMid;
 
@@ -62,8 +65,7 @@ impl<C: CurveAffine> VerifyingKey<C> {
 #[derive(Clone, Debug)]
 pub(crate) struct ProvingKey<C: CurveAffine> {
     permutations: Vec<Polynomial<C::Scalar, LagrangeCoeff>>,
-    polys: Vec<Polynomial<C::Scalar, Coeff>>,
-    pub(super) cosets: Vec<Polynomial<C::Scalar, ExtendedLagrangeCoeff>>,
+    pub(super) polys: Vec<Polynomial<C::Scalar, Coeff>>,
 }
 
 impl<C: SerdeCurveAffine> ProvingKey<C>
@@ -74,32 +76,34 @@ where
     pub(super) fn read<R: io::Read>(reader: &mut R, format: SerdeFormat) -> io::Result<Self> {
         let permutations = read_polynomial_vec(reader, format)?;
         let polys = read_polynomial_vec(reader, format)?;
-        let cosets = read_polynomial_vec(reader, format)?;
+        skip_polynomial_vec::<_, C::Scalar>(reader, format)?;
         Ok(ProvingKey {
             permutations,
             polys,
-            cosets,
         })
     }
 
     /// Writes proving key for a single permutation argument to buffer using `Polynomial::write`.  
     pub(super) fn write<W: io::Write>(
         &self,
+        domain: &EvaluationDomain<C::Scalar>,
         writer: &mut W,
         format: SerdeFormat,
     ) -> io::Result<()> {
         write_polynomial_slice(&self.permutations, writer, format)?;
         write_polynomial_slice(&self.polys, writer, format)?;
-        write_polynomial_slice(&self.cosets, writer, format)?;
+        write_extended_slice(&self.polys, domain, writer, format)?;
         Ok(())
     }
 }
 
 impl<C: CurveAffine> ProvingKey<C> {
-    /// Gets the total number of bytes in the serialization of `self`
-    pub(super) fn bytes_length(&self) -> usize {
+    /// Gets the total number of bytes in the serialization of `self`, given the size of a
+    /// polynomial's values over the extended domain.
+    pub(super) fn bytes_length(&self, extended_len: usize) -> usize {
         polynomial_slice_byte_length(&self.permutations)
             + polynomial_slice_byte_length(&self.polys)
-            + polynomial_slice_byte_length(&self.cosets)
+            + 4
+            + self.polys.len() * (4 + extended_len)
     }
 }

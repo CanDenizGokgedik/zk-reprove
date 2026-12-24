@@ -6,13 +6,14 @@
 //! [plonk]: https://eprint.iacr.org/2019/953
 
 use blake2b_simd::Params as Blake2bParams;
-use group::ff::{Field, FromUniformBytes, PrimeField};
+use group::ff::{Field, FromUniformBytes, PrimeField, WithSmallOrderMulGroup};
 
-use crate::arithmetic::CurveAffine;
+use crate::arithmetic::{parallelize, CurveAffine};
 use crate::helpers::{
-    polynomial_slice_byte_length, read_polynomial_vec, write_polynomial_slice, SerdeCurveAffine,
-    SerdeFormat, SerdePrimeField,
+    polynomial_slice_byte_length, read_polynomial_vec, skip_polynomial_vec, write_extended_slice,
+    write_polynomial_slice, SerdeCurveAffine, SerdeFormat, SerdePrimeField,
 };
+use crate::multicore::{IntoParallelRefIterator, ParallelIterator};
 use crate::plonk::circuit::PinnedConstraintSystem;
 use crate::poly::{
     Coeff, EvaluationDomain, ExtendedLagrangeCoeff, LagrangeCoeff, PinnedEvaluationDomain,
@@ -267,14 +268,84 @@ pub struct PinnedVerificationKey<'a, C: CurveAffine> {
 #[derive(Clone, Debug)]
 pub struct ProvingKey<C: CurveAffine> {
     vk: VerifyingKey<C>,
-    l0: Polynomial<C::Scalar, ExtendedLagrangeCoeff>,
-    l_last: Polynomial<C::Scalar, ExtendedLagrangeCoeff>,
-    l_active_row: Polynomial<C::Scalar, ExtendedLagrangeCoeff>,
     fixed_values: Vec<Polynomial<C::Scalar, LagrangeCoeff>>,
     fixed_polys: Vec<Polynomial<C::Scalar, Coeff>>,
-    fixed_cosets: Vec<Polynomial<C::Scalar, ExtendedLagrangeCoeff>>,
     permutation: permutation::ProvingKey<C>,
     ev: Evaluator<C>,
+}
+
+/// The polynomials of a [`ProvingKey`] that the quotient needs, evaluated at a set of points.
+///
+/// Over the whole extended domain these would dominate the size of the key, so they are
+/// computed from the coefficients when needed instead of being kept.
+pub(crate) struct KeyValues<F: Field> {
+    pub(crate) fixed: Vec<Polynomial<F, ExtendedLagrangeCoeff>>,
+    pub(crate) permutation: Vec<Polynomial<F, ExtendedLagrangeCoeff>>,
+    /// 1 on the first row, 0 on the others.
+    pub(crate) l0: Polynomial<F, ExtendedLagrangeCoeff>,
+    /// 1 on the last row before the blinding rows, 0 on the others.
+    pub(crate) l_last: Polynomial<F, ExtendedLagrangeCoeff>,
+    /// 1 on every row before that one, 0 on the others.
+    pub(crate) l_active_row: Polynomial<F, ExtendedLagrangeCoeff>,
+}
+
+impl<C: CurveAffine> ProvingKey<C> {
+    /// Evaluates the key's polynomials in one coset of the extended domain (see
+    /// [`EvaluationDomain::num_parts`]), or over all of it.
+    pub(crate) fn values_on(&self, part: Option<usize>) -> KeyValues<C::Scalar> {
+        let evaluate = |poly| evaluate_on(&self.vk.domain, part, poly);
+        let [l0, l_last, l_active_row] = self.row_values_on(part);
+        KeyValues {
+            fixed: self.fixed_polys.par_iter().map(evaluate).collect(),
+            permutation: self.permutation.polys.par_iter().map(evaluate).collect(),
+            l0,
+            l_last,
+            l_active_row,
+        }
+    }
+
+    /// `l0`, `l_last` and `l_active_row` of [`KeyValues`].
+    fn row_values_on(
+        &self,
+        part: Option<usize>,
+    ) -> [Polynomial<C::Scalar, ExtendedLagrangeCoeff>; 3] {
+        let domain = &self.vk.domain;
+        let one = C::Scalar::ONE;
+        let n = 1 << domain.k();
+        let last = n - self.vk.cs.blinding_factors() - 1;
+
+        // All coefficients of the first Lagrange polynomial are 1/n.
+        let n_inv = C::Scalar::from(n as u64).invert().unwrap();
+        let l0 = evaluate_on(domain, part, &domain.coeff_from_vec(vec![n_inv; n]));
+
+        // The others are rotations of it: l_i(X) = l_0(omega^-i X).
+        let size = l0.len();
+        let l = |i: usize, idx: usize| l0[(idx + size - i * (size / n)) % size];
+        let values_of = |f: &(dyn Fn(usize) -> C::Scalar + Sync)| {
+            let mut values = l0.clone();
+            parallelize(&mut values, |values, start| {
+                for (i, value) in values.iter_mut().enumerate() {
+                    *value = f(start + i);
+                }
+            });
+            values
+        };
+        let l_last = values_of(&|idx| l(last, idx));
+        let l_active_row = values_of(&|idx| (last..n).fold(one, |acc, i| acc - l(i, idx)));
+        [l0, l_last, l_active_row]
+    }
+}
+
+/// Values of a polynomial in one coset of the extended domain, or over all of it.
+fn evaluate_on<F: WithSmallOrderMulGroup<3>>(
+    domain: &EvaluationDomain<F>,
+    part: Option<usize>,
+    poly: &Polynomial<F, Coeff>,
+) -> Polynomial<F, ExtendedLagrangeCoeff> {
+    match part {
+        None => domain.coeff_to_extended(poly.clone()),
+        Some(part) => domain.coeff_to_part(poly.clone(), part),
+    }
 }
 
 impl<C: CurveAffine> ProvingKey<C>
@@ -292,13 +363,15 @@ where
         C: SerdeCurveAffine,
     {
         let scalar_len = C::Scalar::default().to_repr().as_ref().len();
+        let extended_len = scalar_len * self.vk.domain.extended_len();
         self.vk.bytes_length(format)
             + 12 // bytes used for encoding the length(u32) of "l0", "l_last" & "l_active_row" polys
-            + scalar_len * (self.l0.len() + self.l_last.len() + self.l_active_row.len())
+            + 3 * extended_len
             + polynomial_slice_byte_length(&self.fixed_values)
             + polynomial_slice_byte_length(&self.fixed_polys)
-            + polynomial_slice_byte_length(&self.fixed_cosets)
-            + self.permutation.bytes_length()
+            + 4
+            + self.fixed_polys.len() * (4 + extended_len)
+            + self.permutation.bytes_length(extended_len)
     }
 }
 
@@ -316,15 +389,19 @@ where
     /// Writes a field element into raw bytes in its internal Montgomery representation,
     /// WITHOUT performing the expensive Montgomery reduction.
     /// Does so by first writing the verifying key and then serializing the rest of the data (in the form of field polynomials)
+    ///
+    /// The format is that of upstream halo2, which includes values over the extended domain.
+    /// They are not kept in memory, so they are computed here.
     pub fn write<W: io::Write>(&self, writer: &mut W, format: SerdeFormat) -> io::Result<()> {
         self.vk.write(writer, format)?;
-        self.l0.write(writer, format)?;
-        self.l_last.write(writer, format)?;
-        self.l_active_row.write(writer, format)?;
+        let domain = &self.vk.domain;
+        for values in self.row_values_on(None) {
+            values.write(writer, format)?;
+        }
         write_polynomial_slice(&self.fixed_values, writer, format)?;
         write_polynomial_slice(&self.fixed_polys, writer, format)?;
-        write_polynomial_slice(&self.fixed_cosets, writer, format)?;
-        self.permutation.write(writer, format)?;
+        write_extended_slice(&self.fixed_polys, domain, writer, format)?;
+        self.permutation.write(domain, writer, format)?;
         Ok(())
     }
 
@@ -345,22 +422,19 @@ where
         cs: ConstraintSystemBack<C::Scalar>,
     ) -> io::Result<Self> {
         let vk = VerifyingKey::<C>::read::<R>(reader, format, cs)?;
-        let l0 = Polynomial::read(reader, format)?;
-        let l_last = Polynomial::read(reader, format)?;
-        let l_active_row = Polynomial::read(reader, format)?;
+        // Values over the extended domain follow from the rest of the key: skip them.
+        for _ in 0..3 {
+            Polynomial::<C::Scalar, ExtendedLagrangeCoeff>::read(reader, format)?;
+        }
         let fixed_values = read_polynomial_vec(reader, format)?;
         let fixed_polys = read_polynomial_vec(reader, format)?;
-        let fixed_cosets = read_polynomial_vec(reader, format)?;
+        skip_polynomial_vec::<_, C::Scalar>(reader, format)?;
         let permutation = permutation::ProvingKey::read(reader, format)?;
         let ev = Evaluator::new(vk.cs());
         Ok(Self {
             vk,
-            l0,
-            l_last,
-            l_active_row,
             fixed_values,
             fixed_polys,
-            fixed_cosets,
             permutation,
             ev,
         })

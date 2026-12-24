@@ -32,6 +32,8 @@ A checkpoint (about 1 KB here) is written after every commitment, and the quotie
 computed in independent parts, each kept in an encrypted file. A run that is killed at any
 point, even repeatedly and with a different thread count each time, ends with the reference proof.
 
+> These times predate the lower memory use, which made proofs about 10% slower at k = 14.
+
 Measured on a batched Merkle membership circuit (Poseidon with circomlib's parameters, depth 20;
 11, 46 and 186 memberships), 8 threads, Apple M1. Resume times are relative to a restart.
 
@@ -60,8 +62,8 @@ Savings before the quotient are limited, because only the commitments are skippe
 - [x] Resume on the other architecture, from every save, in both directions (checked in CI)
 - [ ] TLA+ model of the checkpoint state machine
 - [x] Time and memory measurements up to k = 20 ([docs/memory.md](docs/memory.md))
-- [ ] Less memory: compute the proving key's extended cosets on demand (about 80% of the memory held
-  before proving a Merkle batch; streaming the SRS alone saves only 3-5% of the peak)
+- [x] Less memory: the proving key's extended cosets are computed on demand (peak for a Merkle batch
+  at k = 20: 4.6 GB before, 1.6 GB now)
 
 ## Usage
 

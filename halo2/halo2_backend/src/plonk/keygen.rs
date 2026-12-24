@@ -10,7 +10,7 @@ use halo2_middleware::zal::impls::H2cEngine;
 
 use super::{evaluation::Evaluator, permutation, Polynomial, ProvingKey, VerifyingKey};
 use crate::{
-    arithmetic::{parallelize, CurveAffine},
+    arithmetic::CurveAffine,
     plonk::circuit::{
         ConstraintSystemBack, ExpressionBack, GateBack, LookupArgumentBack, QueryBack,
         ShuffleArgumentBack, VarBack,
@@ -117,11 +117,6 @@ where
         })
         .collect();
 
-    let fixed_cosets = fixed_polys
-        .iter()
-        .map(|poly| vk.domain.coeff_to_extended(poly.clone()))
-        .collect();
-
     let fixed_values = circuit
         .preprocessing
         .fixed
@@ -129,32 +124,6 @@ where
         .into_iter()
         .map(Polynomial::new_lagrange_from_vec)
         .collect();
-
-    let l0 = vk.domain.lagrange_extended(0usize);
-
-    // Compute l_blind(X) which evaluates to 1 for each blinding factor row
-    // and 0 otherwise over the domain.
-    let mut l_blind = vk.domain.empty_lagrange();
-    for evaluation in l_blind[..].iter_mut().rev().take(vk.cs.blinding_factors()) {
-        *evaluation = C::Scalar::ONE;
-    }
-    let l_blind = vk.domain.lagrange_to_coeff(l_blind);
-    let l_blind = vk.domain.coeff_to_extended(l_blind);
-
-    // Compute l_last(X) which evaluates to 1 on the first inactive row (just
-    // before the blinding factors) and 0 otherwise over the domain
-    let idx = params.n() as usize - vk.cs.blinding_factors() - 1;
-    let l_last = vk.domain.lagrange_extended(idx);
-
-    // Compute l_active_row(X)
-    let one = C::Scalar::ONE;
-    let mut l_active_row = vk.domain.empty_extended();
-    parallelize(&mut l_active_row, |values, start| {
-        for (i, value) in values.iter_mut().enumerate() {
-            let idx = i + start;
-            *value = one - (l_last[idx] + l_blind[idx]);
-        }
-    });
 
     // Compute the optimized evaluation data structure
     let ev = Evaluator::new(&vk.cs);
@@ -169,12 +138,8 @@ where
 
     Ok(ProvingKey {
         vk,
-        l0,
-        l_last,
-        l_active_row,
         fixed_values,
         fixed_polys,
-        fixed_cosets,
         permutation: permutation_pk,
         ev,
     })
