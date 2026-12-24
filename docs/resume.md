@@ -127,7 +127,10 @@ Sonra dosya yazımı ayrı bir thread'e alındı. Ek yük, iki sürümün dönü
 | | k = 14 | k = 16 | k = 18 |
 |---|---|---|---|
 | Prover diski beklerken | +%20-22 | +%0-9 | +%2-7 |
-| Ayrı thread'de | +%4-5 | +%1-2 | +%1-2 |
+| Ayrı thread'de | +%4-5 | +%1-2 | ortanca +%2 |
+
+k = 18'de yeni sürümün yedi koşusu -%5 ile +%12 arasında dağıldı (beşi +%0,6 ile +%2,3 arasında). Diğer sütunlarda sürüm başına iki
+(k = 16) veya üç koşu var.
 
 ### Yapay test devresi
 
@@ -166,7 +169,7 @@ daha pahalı olduğu için hepsini atlamak da daha çok kazandırıyor.
   yaklaşık altıda biri yetiyor. Quotient'in ortasında kazanç genel olarak artıyor ama ölçüm gürültüsüne yakın.
 - **Quotient'ten önceki kazanç sınırlı.** Atlanan yalnızca MSM'ler; FFT'ler ve çarpım polinomları tekrarlanıyor.
   k = 14'te bu kesintide devam etmek baştan başlamaktan hızlı değil (%103-105).
-- **Ek yük artık küçük:** k = 14'te %4-5, k = 16 ve 18'de %1-2. Tablolardaki ek yükler eski sürüme ait.
+- **Ek yük artık küçük:** k = 14'te %4-5, k = 16 ve 18'de yaklaşık %2. Tablolardaki ek yükler eski sürüme ait.
 
 ### Parçalı hesabın proof süresine etkisi
 
