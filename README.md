@@ -70,7 +70,8 @@ the overhead was measured later than the rest. See
 
 ## Using it with your own circuit
 
-`reprove_halo2::prover::Job` proves any halo2 circuit over BN254 (KZG, SHPLONK):
+`reprove_halo2::prover::Job` proves any halo2 circuit over BN254 (KZG, SHPLONK; for GWC
+openings use `Job::with_multiopen`):
 
 ```rust
 let seed = reprove_seed::load("job.seed".as_ref())?;

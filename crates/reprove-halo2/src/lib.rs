@@ -17,7 +17,7 @@ use halo2_proofs::{
     poly::{kzg::commitment::ParamsKZG, Rotation},
 };
 use halo2curves::bn256::{Bn256, Fr, G1Affine};
-use prover::Resumed;
+use prover::{Multiopen, Resumed};
 use rand_core::RngCore;
 use reprove_rand::{RandomnessSource, Seed};
 use resume::Saved;
@@ -289,12 +289,24 @@ impl<C: Workload> ProvingJob<C> {
 
     /// Checks a proof with the fork's verifier, which ReProve does not modify.
     pub fn verify(&self, proof: &[u8]) -> bool {
-        prover::verify(&self.params, &self.pk, &self.instances, proof)
+        prover::verify(
+            &self.params,
+            &self.pk,
+            &self.instances,
+            Multiopen::Shplonk,
+            proof,
+        )
     }
 
     /// As [`Self::verify`], against a different public input.
     pub fn verify_for_input(&self, proof: &[u8], x: u64) -> bool {
-        prover::verify(&self.params, &self.pk, &[vec![vec![Fr::from(x)]]], proof)
+        prover::verify(
+            &self.params,
+            &self.pk,
+            &[vec![vec![Fr::from(x)]]],
+            Multiopen::Shplonk,
+            proof,
+        )
     }
 }
 

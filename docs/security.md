@@ -30,7 +30,7 @@ Sırayla değiştirerek ilerleriz; her adımda saldırgan farkı göremez:
 
 1. K, farklı iş girdileri için bağımsız rastgele anahtarlarla değiştirilir (varsayım 2). İki farklı işin girdisi
    aynı kodlamaya düşmez: uzunluğu değişen tek alan x'tir ve sondadır. x bütün devrelerin bütün
-   açık girdi sütunlarını, her listenin uzunluğuyla birlikte içerir.
+   açık girdi sütunlarını, her listenin uzunluğuyla birlikte içerir. GWC ve SHPLONK ile açılan iki proof ayrı işlerdir.
 2. K' ve checkpoint anahtarları bağımsız rastgele değerlerle değiştirilir (2, 3, 4).
 3. Her r, düzgün rastgele 64 byte'ın mod p değeriyle değiştirilir (3). Bunun için hiçbir (etiket, indeks) iki kez
    kullanılmamalıdır. Etiketler 64 bite çakışmadan paketlenir; tekrarı `audit` özelliği çalıştırılan devrelerde arar.
