@@ -76,7 +76,11 @@ E1 ve E2 ayrıca Merkle devresinde k = 11'de denendi ve aynı sonucu verdi.
 | E6 | Başka seed, başka devre, bozuk, yeni sürüm, yarım dosya | Hepsi reddedildi, iş baştan bitti |
 | E6 | Küçük bir dosyada her byte'ı bozma ve her uzunlukta kesme | Hepsi reddedildi |
 | Quotient | Bozuk veya silinmiş parça, silinmiş checkpoint, aynı yolda başka iş | Referans proof; yalnızca o parça yeniden hesaplandı |
+| Rastgele | 40 senaryo (k = 6): aynı yolda iki iş; kesinti, thread sayısı ve bellek modu rastgele; dosyalar bozuluyor, siliniyor, yer değiştiriyor, eskisiyle değiştiriliyor | Hep referans proof |
 | E7 | Gerçek süreci art arda `SIGKILL` ile öldürme, thread sayısını değiştirme | Referans proof |
+
+Rastgele test, bilerek eklenen iki hatayı (quotient dosyasını konumuna bağlamamak, MAC'i denetlememek) ilk 20 senaryoda
+yakaladı.
 
 `SIGKILL` süreç ölümünü dener, elektrik kesintisini değil. Ona karşı `fsync` kullanılıyor ama bu test edilmedi.
 
