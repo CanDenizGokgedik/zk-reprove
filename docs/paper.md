@@ -6,9 +6,9 @@
 
 Zero-knowledge provers run for a long time and get interrupted. Restarting wastes the work done so far, and resuming
 is delicate: the blinding values that hide the witness must be neither lost, nor stored in the clear, nor mixed with
-fresh ones. We describe ReProve, a change to the PSE halo2 prover (KZG, SHPLONK) after which a job stopped at any point
+fresh ones. We describe ReProve, a change to the PSE halo2 prover (KZG, with SHPLONK or GWC openings) after which a job stopped at any point
 finishes with the same proof, byte for byte, as an uninterrupted run. It may continue with another thread count, with
-the SRS in memory or on disk and, on the two small circuits we tested, on another CPU architecture. Every blinding
+the SRS in memory or on disk and, for the circuits we tested, on another CPU architecture. Every blinding
 value is a function of a secret job key and its position, so checkpoints hold no randomness. The proof format and the
 verifier are unchanged. On a Poseidon Merkle membership circuit with 2^18 rows, checkpoints add about 2% to the proving time.
 Resuming takes 52% of a restart once the quotient polynomial is done and 16% at the very end, but still 86% before the
@@ -67,7 +67,8 @@ circuits, or two versions of the software, from using the same masks for differe
 [security.md](security.md) argues that these proofs hide the witness as stock proofs do. The argument needs one property
 from the application: the hashed witness must determine everything the circuit assigns. If it does not, two runs of one
 job use the same masks on different polynomials. ReProve notices this when an authentic checkpoint disagrees with the
-run, and reports it.
+run. It then stops and leaves the checkpoint as it is, so that every later run stops too. It cannot notice it once the
+checkpoint is deleted, or between two runs at the same time.
 
 ## 5. Checkpoints
 
@@ -86,6 +87,10 @@ domain. They are derived per part and dropped.
 **Files.** A separate thread writes the files in order, so the prover does not wait for the disk; a crash loses at most the
 few saves still queued. Writes go to a temporary file that is synced and renamed. Checkpoints carry a MAC. A file that is damaged or
 belongs to another job is moved aside, and the job starts over.
+
+**SRS on disk.** A commitment made from a damaged SRS file would be wrong and still carry a correct hash, since the hash
+covers the polynomial only. The prover therefore compares every block it reads with a checksum taken when the file was
+written, and stops on a difference with its checkpoint intact.
 
 ## 6. Model
 
@@ -108,7 +113,9 @@ circomlib's parameters, depth 20).
 **Correctness.** We interrupted jobs after every save and continued with other thread counts, across memory modes, and
 between x86-64 and ARM64 in both directions; from two processes at once; from damaged and foreign files; and by killing
 a real process repeatedly. The result was always the reference proof. These tests use small
-circuits (k = 6 to 11). A script also killed a k = 17 job every few saves, again with the same proof at the end.
+circuits (k = 6 to 11). At k = 16, a job stopped halfway through the quotient on x86-64 or ARM64 Linux and finished on
+the other gave the proof made on the M1. A script also killed a k = 17 job every few saves, again with the same proof at
+the end.
 
 **Time.** Times relative to a restart without checkpoints:
 
@@ -137,7 +144,7 @@ time: 11% at k = 14. Streaming the SRS lowers the peak by a further 7-8%.
 
 ## 8. Limitations
 
-- One prover, one commitment scheme and two circuits. No comparison with other resumable provers.
+- One prover and one commitment scheme. Times are for one circuit; the tests add two small ones. No comparison with other resumable provers.
 - All times come from one laptop. Architecture independence was tested at k = 8, 11 and 16 only, on
   x86-64 and ARM64.
 - Power loss was not tested, only killed processes.
