@@ -107,7 +107,8 @@ circomlib's parameters, depth 20).
 
 **Correctness.** We interrupted jobs after every save and continued with other thread counts, across memory modes, and
 between x86-64 and ARM64 in both directions; from two processes at once; from damaged and foreign files; and by killing
-a real process repeatedly. The result was always the reference proof. These tests use small circuits (k = 8 and 11).
+a real process repeatedly. The result was always the reference proof. These tests use small
+circuits (k = 6 to 11). A script also killed a k = 17 job every few saves, again with the same proof at the end.
 
 **Time.** Times relative to a restart without checkpoints:
 
