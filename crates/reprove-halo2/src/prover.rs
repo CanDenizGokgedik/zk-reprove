@@ -1,4 +1,4 @@
-//! Resumable proving for any halo2 circuit over BN254 (KZG, SHPLONK).
+//! Resumable proving for any halo2 circuit over BN254 (KZG, with SHPLONK or GWC openings).
 //!
 //! ```no_run
 //! # use halo2_proofs::{plonk::*, poly::kzg::commitment::ParamsKZG};
@@ -31,10 +31,10 @@ use halo2_proofs::{
         create_proof_with_engine, verify_proof_multi, Circuit, Error as ProofError, ProvingKey,
     },
     poly::{
-        commitment::Params,
+        commitment::{self, Params},
         kzg::{
             commitment::{KZGCommitmentScheme, ParamsKZG},
-            multiopen::{ProverSHPLONK, VerifierSHPLONK},
+            multiopen::{ProverGWC, ProverSHPLONK, VerifierGWC, VerifierSHPLONK},
             strategy::SingleStrategy,
         },
     },
@@ -53,6 +53,14 @@ use std::{
     fmt, io,
     path::{Path, PathBuf},
 };
+
+/// How the prover opens its commitments at the end. The verifier must use the same one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Multiopen {
+    #[default]
+    Shplonk,
+    Gwc,
+}
 
 /// Why there is no proof.
 #[derive(Debug)]
@@ -104,6 +112,7 @@ pub struct Job<'a, C> {
     pk: &'a ProvingKey<G1Affine>,
     circuits: &'a [C],
     instances: &'a [Vec<Vec<Fr>>],
+    multiopen: Multiopen,
     source: RandomnessSource,
 }
 
@@ -124,11 +133,42 @@ impl<'a, C: Circuit<Fr>> Job<'a, C> {
         witness: &[u8],
         seed: &Seed,
     ) -> Self {
+        let multiopen = Multiopen::Shplonk;
+        Self::with_multiopen(
+            params,
+            params_digest,
+            pk,
+            circuits,
+            instances,
+            witness,
+            seed,
+            multiopen,
+        )
+    }
+
+    /// As [`Self::new`], with a choice of opening. The two are different jobs with different
+    /// masks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_multiopen(
+        params: &'a ParamsKZG<Bn256>,
+        params_digest: &[u8; 32],
+        pk: &'a ProvingKey<G1Affine>,
+        circuits: &'a [C],
+        instances: &'a [Vec<Vec<Fr>>],
+        witness: &[u8],
+        seed: &Seed,
+        multiopen: Multiopen,
+    ) -> Self {
+        let mut x = encode_instances(instances);
+        // The encoding above shows its own end, so a suffix cannot be mistaken for a value.
+        if multiopen == Multiopen::Gwc {
+            x.extend(b"GWC");
+        }
         let source = RandomnessSource::derive(
             seed,
             params_digest,
             &digest(pk.get_vk().transcript_repr().to_repr().as_ref()),
-            &encode_instances(instances),
+            &x,
             &digest(witness),
         );
         Self {
@@ -136,6 +176,7 @@ impl<'a, C: Circuit<Fr>> Job<'a, C> {
             pk,
             circuits,
             instances,
+            multiopen,
             source,
         }
     }
@@ -183,7 +224,7 @@ impl<'a, C: Circuit<Fr>> Job<'a, C> {
 
     /// Checks a proof with the fork's verifier, which ReProve does not modify.
     pub fn verify(&self, proof: &[u8]) -> bool {
-        verify(self.params, self.pk, self.instances, proof)
+        verify(self.params, self.pk, self.instances, self.multiopen, proof)
     }
 
     /// Where [`Self::prove_resumable`] keeps a part of the quotient for this job.
@@ -220,20 +261,23 @@ impl<'a, C: Circuit<Fr>> Job<'a, C> {
         rng: impl RngCore,
         msm: impl MsmAccel<G1Affine>,
     ) -> Result<Vec<u8>, Error> {
+        match self.multiopen {
+            Multiopen::Shplonk => self.create::<ProverSHPLONK<'_, Bn256>>(rng, msm),
+            Multiopen::Gwc => self.create::<ProverGWC<'_, Bn256>>(rng, msm),
+        }
+    }
+
+    fn create<P: commitment::Prover<'a, Scheme>>(
+        &self,
+        rng: impl RngCore,
+        msm: impl MsmAccel<G1Affine>,
+    ) -> Result<Vec<u8>, Error> {
         let engine = PlonkEngineConfig::new()
             .set_curve::<G1Affine>()
             .set_msm(msm)
             .build();
         let mut transcript = Blake2bWrite::<_, G1Affine, Challenge255<_>>::init(vec![]);
-        create_proof_with_engine::<
-            KZGCommitmentScheme<Bn256>,
-            ProverSHPLONK<'_, Bn256>,
-            _,
-            _,
-            _,
-            _,
-            _,
-        >(
+        create_proof_with_engine::<Scheme, P, _, _, _, _, _>(
             engine,
             self.params,
             self.pk,
@@ -247,19 +291,35 @@ impl<'a, C: Circuit<Fr>> Job<'a, C> {
     }
 }
 
+type Scheme = KZGCommitmentScheme<Bn256>;
+
 pub(crate) fn verify(
     params: &ParamsKZG<Bn256>,
     pk: &ProvingKey<G1Affine>,
     instances: &[Vec<Vec<Fr>>],
+    multiopen: Multiopen,
     proof: &[u8],
 ) -> bool {
+    let params = params.verifier_params();
+    let vk = pk.get_vk();
     let mut transcript = Blake2bRead::<_, G1Affine, Challenge255<_>>::init(proof);
-    verify_proof_multi::<KZGCommitmentScheme<Bn256>, VerifierSHPLONK<Bn256>, _, _, SingleStrategy<_>>(
-        &params.verifier_params(),
-        pk.get_vk(),
-        instances,
-        &mut transcript,
-    )
+    match multiopen {
+        Multiopen::Shplonk => verify_proof_multi::<
+            Scheme,
+            VerifierSHPLONK<Bn256>,
+            _,
+            _,
+            SingleStrategy<_>,
+        >(&params, vk, instances, &mut transcript),
+        Multiopen::Gwc => {
+            verify_proof_multi::<Scheme, VerifierGWC<Bn256>, _, _, SingleStrategy<_>>(
+                &params,
+                vk,
+                instances,
+                &mut transcript,
+            )
+        }
+    }
 }
 
 /// Digest of the whole SRS. Take it while the SRS is in memory, before

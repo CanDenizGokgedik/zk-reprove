@@ -6,7 +6,7 @@ mod own_circuit;
 
 use halo2curves::bn256::Fr;
 use own_circuit::{public_inputs, setup, witness, Factors};
-use reprove_halo2::prover::{params_digest, Error, Job};
+use reprove_halo2::prover::{params_digest, Error, Job, Multiopen};
 use reprove_rand::Seed;
 use std::fs;
 
@@ -19,25 +19,34 @@ fn own_circuit_resumes_from_every_save() {
     let factors = FACTORS.map(Fr::from);
     let (circuits, instances) = ([Factors(Some(factors))], [public_inputs(factors)]);
     let (secret, seed) = (witness(factors), Seed::new([5; 32]));
-    let job = Job::new(&params, &digest, &pk, &circuits, &instances, &secret, &seed);
+    let [shplonk, gwc] = [Multiopen::Shplonk, Multiopen::Gwc].map(|multiopen| {
+        Job::with_multiopen(
+            &params, &digest, &pk, &circuits, &instances, &secret, &seed, multiopen,
+        )
+    });
+    for (job, other) in [(&shplonk, &gwc), (&gwc, &shplonk)] {
+        let reference = job.prove().unwrap();
+        assert!(job.verify(&reference) && !other.verify(&reference));
 
-    let reference = job.prove().unwrap();
-    assert!(job.verify(&reference));
-
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("job.ckpt");
-    let mut saves = Vec::new();
-    job.prove_resumable(&path, |_| saves.push(fs::read(&path).unwrap()))
-        .unwrap();
-    for (i, save) in saves.iter().enumerate() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("job.ckpt");
+        // The two do not share masks, so neither may continue from the other's files.
+        assert_ne!(job.quotient_path(&path, 0), other.quotient_path(&path, 0));
+        let mut saves = Vec::new();
+        let run = job
+            .prove_resumable(&path, |_| saves.push(fs::read(&path).unwrap()))
+            .unwrap();
+        assert_eq!(saves.len(), run.computed + run.quotient_computed);
+        for (i, save) in saves.iter().enumerate() {
+            job.discard_checkpoint(&path).unwrap();
+            fs::write(&path, save).unwrap();
+            let run = job.prove_resumable(&path, |_| {}).unwrap();
+            assert!(run.proof == reference && !run.diverged, "save {i}");
+            assert!(run.reused > 0 && run.rejection.is_none(), "save {i}");
+        }
         job.discard_checkpoint(&path).unwrap();
-        fs::write(&path, save).unwrap();
-        let run = job.prove_resumable(&path, |_| {}).unwrap();
-        assert!(run.proof == reference && !run.diverged, "save {i}");
-        assert!(run.reused > 0 && run.rejection.is_none(), "save {i}");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
-    job.discard_checkpoint(&path).unwrap();
-    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
 }
 
 /// Every public input is part of the job, not only the first column. Otherwise two jobs that
