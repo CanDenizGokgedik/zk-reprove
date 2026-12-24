@@ -29,6 +29,9 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+/// Coefficients per block of a tag.
+const TAG_BLOCK: usize = 4096;
+
 /// What has just become durable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Saved {
@@ -100,11 +103,32 @@ impl<M, F: FnMut(Saved)> ResumableMsm<M, F> {
     }
 
     /// Keyed, because an unblinded polynomial could otherwise be guessed from its hash.
+    ///
+    /// Blocks are hashed in parallel, then their hashes. The block size is part of the tag, so it
+    /// must not depend on the number of threads. Changing anything here needs a new
+    /// [`reprove_checkpoint::FORMAT_VERSION`]: an old tag would look like a reused mask.
     fn tag<S: PrimeField>(&self, call: usize, coeffs: &[S]) -> [u8; 32] {
-        let mut hash = Blake2b::new().hash_length(32).key(&self.tag_key).to_state();
+        let key = &self.tag_key;
+        let hasher = |personal: &[u8; 16]| {
+            let mut params = Blake2b::new();
+            params.hash_length(32).key(key).personal(personal);
+            params
+        };
+        let blocks: Vec<_> = coeffs
+            .par_chunks(TAG_BLOCK)
+            .map(|block| {
+                let mut hash = hasher(b"ReProve-tag-leaf").to_state();
+                for c in block {
+                    hash.update(c.to_repr().as_ref());
+                }
+                hash.finalize()
+            })
+            .collect();
+        let mut hash = hasher(b"ReProve-tag-root").to_state();
         hash.update(&(call as u64).to_le_bytes());
-        for c in coeffs {
-            hash.update(c.to_repr().as_ref());
+        hash.update(&(coeffs.len() as u64).to_le_bytes());
+        for block in &blocks {
+            hash.update(block.as_bytes());
         }
         hash.finalize().as_bytes().try_into().expect("32-byte tag")
     }
@@ -270,6 +294,43 @@ mod tests {
     use halo2curves::bn256::{Fr, G1Affine, G1};
     use reprove_checkpoint::Keys;
     use std::fs;
+
+    /// Tags are stored, so they must not change with the thread count or by accident. Computed
+    /// separately with Python's hashlib.
+    #[test]
+    fn tags_are_stable() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Keys {
+            job_id: [1; 32],
+            mac: [2; 32],
+        };
+        let (checkpoint, _) = Checkpoint::open(&dir.path().join("job.ckpt"), keys).unwrap();
+        let parts = dir.path().join("part");
+        let engine = ResumableMsm::new(
+            H2cEngine::new(),
+            checkpoint,
+            parts,
+            [4; 32],
+            [3; 32],
+            |_| {},
+        );
+        let coeffs: Vec<_> = (0..2 * TAG_BLOCK as u64 + 5).map(Fr::from).collect();
+        for threads in [1, 3, 8] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            let tag: String = pool
+                .install(|| engine.tag(7, &coeffs))
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            assert_eq!(
+                tag,
+                "ca3c38165161d804f88cf870bbeadcb2ddc93d86a35f94a9a8c72765d3a8c63d"
+            );
+        }
+    }
 
     /// An authentic file whose content no longer matches what the prover commits to.
     #[test]

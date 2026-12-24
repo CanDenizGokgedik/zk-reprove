@@ -106,6 +106,10 @@ Poseidon (BN254, 8 + 57 tur); yayımlanmış test vektörüyle doğrulandı. 12 
 yük bu yüzden güvenilir değil. Diğer sütunlarda da birkaç puanlık oynama var: k = 18'de 2/5 parçanın 1/5'ten yavaş
 görünmesi bunu gösteriyor.
 
+Bu ölçümden sonra etiket hesabı çekirdeklere dağıtıldı (4096 katsayılık bloklar; checkpoint biçimi 2). k = 18'de bir
+etiketin hesabı 13,8 ms'den 2,6 ms'ye, en sondaki kesintiden devam 1090 ms'den 995 ms'ye indi (dönüşümlü koşuların en
+iyisi). Tablodaki süreler yenilenmedi. Eski biçimdeki checkpoint'ler reddedilir ve iş baştan başlar.
+
 ### Yapay test devresi
 
 Bütün argümanları (lookup, shuffle, iki faz) içeren devre. 15 commitment, 4 quotient parçası. Yalnızca k = 18
