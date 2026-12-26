@@ -13,7 +13,6 @@
 //! let job = Job::new(&params, &digest, &pk, &circuits, &instances, secret_input, &seed);
 //! // Killed at any point, the same call continues where it stopped.
 //! let run = job.prove_resumable("job.ckpt".as_ref(), |_| {})?;
-//! assert!(job.verify(&run.proof));
 //! reprove_checkpoint::write_file("job.proof".as_ref(), &run.proof)?;
 //! job.discard_checkpoint("job.ckpt".as_ref())?;
 //! # Ok(())
@@ -80,6 +79,12 @@ pub enum Error {
     /// `ParamsKZG::enable_streaming` wrote. The checkpoint stays good: restore the files and
     /// prove again.
     Srs(io::Error),
+    /// The finished proof does not verify, so it is withheld: a wrong proof is useless and, after
+    /// a fault, might leak the witness. Usually the witness or the public inputs do not satisfy
+    /// the circuit. If they do, something went wrong while computing. The checkpoint is kept and
+    /// would lead to the same result: call [`Job::discard_checkpoint`] and start over with a new
+    /// seed.
+    Invalid,
 }
 
 impl fmt::Display for Error {
@@ -93,6 +98,11 @@ impl fmt::Display for Error {
                  use a new seed"
             ),
             Self::Srs(e) => write!(f, "the SRS cannot be read: {e}"),
+            Self::Invalid => write!(
+                f,
+                "the proof does not verify: the inputs do not satisfy the circuit, \
+                 or the computation went wrong"
+            ),
         }
     }
 }
@@ -101,6 +111,7 @@ impl std::error::Error for Error {}
 
 /// Result of [`Job::prove_resumable`].
 pub struct Resumed {
+    /// Already verified.
     pub proof: Vec<u8>,
     /// Why an existing checkpoint was not used, if there was one.
     pub rejection: Option<Rejection>,
@@ -195,14 +206,22 @@ impl<'a, C: Circuit<Fr>> Job<'a, C> {
         }
     }
 
-    /// Proves without a checkpoint.
+    /// Proves without a checkpoint. The proof is verified before it is returned.
     pub fn prove(&self) -> Result<Vec<u8>, Error> {
-        self.prove_with(self.key.prover_rng(), H2cEngine::new())
+        self.checked(self.prove_with(self.key.prover_rng(), H2cEngine::new())?)
+    }
+
+    fn checked(&self, proof: Vec<u8>) -> Result<Vec<u8>, Error> {
+        if self.verify(&proof) {
+            Ok(proof)
+        } else {
+            Err(Error::Invalid)
+        }
     }
 
     /// Proves while keeping a checkpoint at `path`, continuing from it if it is usable.
     /// `on_save` runs each time more progress is on disk, on the thread that writes it. The prover
-    /// does not wait for the disk, except at the end.
+    /// does not wait for the disk, except at the end. The proof is verified before it is returned.
     pub fn prove_resumable(
         &self,
         path: &Path,
@@ -236,7 +255,7 @@ impl<'a, C: Circuit<Fr>> Job<'a, C> {
             },
         };
         Ok(Resumed {
-            proof: proof?,
+            proof: self.checked(proof?)?,
             rejection,
             reused: stats.reused,
             computed: stats.computed,

@@ -226,8 +226,9 @@ cargo run --release -p reprove-halo2 --example resume_cost merkle 14 16 18
   16); on the Merkle circuit it reduces peak memory by only 7-8% ([memory.md](memory.md)).
 - If the SRS is in memory, or its files were written by another process (`streaming_params`), its
   contents are not checked. A commitment corrupted during the computation enters the checkpoint with a
-  correct tag, and the resulting proof does not verify. Every proof should therefore be verified before
-  it is published; if it does not verify, delete the checkpoint and start the job over.
+  correct tag, and the resulting proof does not verify. `prove` and `prove_resumable` verify every
+  proof before returning it and withhold a wrong one with `Error::Invalid`. The checkpoint then has to
+  be deleted (`discard_checkpoint`) and the job started over with a new seed.
 - If snark-stream's `SS_OOC_REPLACE` quotient path is used, parts of the quotient are not saved and
   intermediate values are written to disk unencrypted. ReProve does not enable this path.
 - The quotient files take `d * n * 32` bytes in total: about 168 MB for the Merkle circuit at k = 20.

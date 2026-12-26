@@ -52,6 +52,34 @@ fn own_circuit_resumes_from_every_save() {
     }
 }
 
+/// A proof of something false never leaves the prover, and its checkpoint can be cleaned up.
+#[test]
+fn proof_that_does_not_verify_is_withheld() {
+    let (params, pk) = setup();
+    let digest = params_digest(&params);
+    let factors = FACTORS.map(Fr::from);
+    let circuits = [Factors(Some(factors))];
+    let (secret, seed) = (witness(factors), Seed::new([5; 32]));
+    let mut wrong = public_inputs(factors);
+    wrong[1][0] += Fr::from(1);
+    let instances = [wrong];
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("job.ckpt");
+    for multiopen in [Multiopen::Shplonk, Multiopen::Gwc] {
+        let job = Job::with_multiopen(
+            &params, &digest, &pk, &circuits, &instances, &secret, &seed, multiopen,
+        );
+        assert!(matches!(job.prove(), Err(Error::Invalid)));
+        for _ in 0..2 {
+            let run = job.prove_resumable(&path, |_| {});
+            assert!(matches!(run, Err(Error::Invalid)));
+            assert!(path.exists());
+        }
+        job.discard_checkpoint(&path).unwrap();
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+}
+
 /// Every public input is part of the job, not only the first column. Otherwise two jobs that
 /// differ in the second one would share their masks.
 #[test]
