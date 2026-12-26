@@ -102,9 +102,8 @@ let seed = reprove_seed::load("job.seed".as_ref())?;
 let digest = params_digest(&params); // while the SRS is in memory
 let job = Job::new(&params, &digest, &pk, &circuits, &instances, &secret_inputs, &seed);
 
-// Killed at any point, the same call continues where it stopped.
+// Killed at any point, the same call continues where it stopped. It returns only proofs that verify.
 let run = job.prove_resumable("job.ckpt".as_ref(), |_| {})?;
-assert!(job.verify(&run.proof));
 reprove_checkpoint::write_file("job.proof".as_ref(), &run.proof)?;
 job.discard_checkpoint("job.ckpt".as_ref())?;
 ```

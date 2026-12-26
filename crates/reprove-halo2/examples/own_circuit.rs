@@ -120,9 +120,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let job = Job::new(&params, &digest, &pk, &circuits, &instances, &secret, &seed);
 
     let run = job.prove_resumable(checkpoint.as_ref(), |saved| eprintln!("saved {saved:?}"))?;
-    if !job.verify(&run.proof) {
-        return Err("do not use this proof".into());
-    }
     reprove_checkpoint::write_file(output.as_ref(), &run.proof)?;
     job.discard_checkpoint(checkpoint.as_ref())?;
     println!(

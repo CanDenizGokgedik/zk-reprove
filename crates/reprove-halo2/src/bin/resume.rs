@@ -6,7 +6,7 @@
 //! Without `--seed` it uses a fixed public seed: test use only. With an SRS directory, the SRS
 //! is written there and streamed.
 
-use reprove_halo2::{proof_hash, Job};
+use reprove_halo2::{proof_hash, prover::Error, Job};
 use std::{fs, io, path::Path};
 
 const USAGE: &str = "usage: resume [--seed <seed file>] [--proof <output file>] \
@@ -58,7 +58,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         job.stream_srs(dir.as_ref(), 1 << 12)?;
     }
     let threads = threads.parse()?;
-    let run = job.prove_resumable(threads, path.as_ref(), |saved| eprintln!("saved {saved:?}"))?;
+    let run = job.prove_resumable(threads, path.as_ref(), |saved| eprintln!("saved {saved:?}"));
+    if let Err(Error::Invalid) = run {
+        // A damaged SRS file leaves wrong commitments in the checkpoint.
+        job.discard_checkpoint(path.as_ref())?;
+        return Err("the proof does not verify; the checkpoint was deleted".into());
+    }
+    let run = run?;
     if let Some(why) = run.rejection {
         eprintln!("checkpoint not used: {why}");
     }
@@ -68,22 +74,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(e) = run.cache_error {
         eprintln!("quotient could not be cached: {e}");
     }
-    let verified = job.verify(&run.proof);
-    if let (Some(file), true) = (&proof_file, verified) {
+    if let Some(file) = &proof_file {
         store(file.as_ref(), &run.proof).map_err(|e| format!("{file}: {e}"))?;
     }
     println!(
-        "{} reused={} computed={} quotient_reused={} verified={}",
+        "{} reused={} computed={} quotient_reused={} verified=true",
         proof_hash(&run.proof),
         run.reused,
         run.computed,
-        run.quotient_reused,
-        verified
+        run.quotient_reused
     );
-    // Also after a bad proof: a damaged SRS file leaves wrong commitments in the checkpoint.
     job.discard_checkpoint(path.as_ref())?;
-    if !verified {
-        return Err("the proof does not verify; the checkpoint was deleted".into());
-    }
     Ok(())
 }

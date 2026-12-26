@@ -98,7 +98,8 @@ polynomials of the earlier phases are the same, with the same masks, but are ope
 points. Masks are meant to hide only the openings of one proof.
 
 **A fault in the computation** after the values were assigned is not covered either: it can put the same
-masks on a different polynomial.
+masks on a different polynomial. A proof that no longer verifies because of such a fault is at least never
+returned (`Error::Invalid`).
 
 As a safety net for the last two cases, a tag that does not match, in a checkpoint whose MAC is valid,
 stops the prover with `Error::Diverged`. It leaves the checkpoint untouched, so every later run stops as
