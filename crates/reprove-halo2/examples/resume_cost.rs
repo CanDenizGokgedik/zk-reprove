@@ -1,8 +1,8 @@
 //! What checkpointing costs and what a resume saves.
-//! Usage: `resume_cost [merkle] [stream] [k ...]` (default 14 16). `stream` reads the SRS from disk.
+//! Usage: `resume_cost [merkle | liabilities] [stream] [k ...]` (default 14 16). `stream` reads the SRS from disk.
 //! Reports medians of three runs on all cores.
 
-use reprove_halo2::{resume::Saved, Job, MerkleJob, ProvingJob, Workload};
+use reprove_halo2::{resume::Saved, Job, LiabilitiesJob, MerkleJob, ProvingJob, Workload};
 use std::{error::Error, fs, time::Instant};
 
 fn median_ms(mut run: impl FnMut()) -> f64 {
@@ -22,7 +22,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         args.retain(|a| a != name);
         args.len() < before
     };
-    let (merkle, stream) = (flag("merkle"), flag("stream"));
+    let (merkle, liabilities, stream) = (flag("merkle"), flag("liabilities"), flag("stream"));
     let mut ks: Vec<u32> = args
         .iter()
         .map(|a| a.parse().expect("k must be an integer"))
@@ -33,6 +33,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     for k in ks {
         if merkle {
             measure(k, stream, MerkleJob::new(k, [42; 32]))?;
+        } else if liabilities {
+            measure(k, stream, LiabilitiesJob::new(k, [42; 32]))?;
         } else {
             measure(k, stream, Job::new(k, [42; 32]))?;
         }

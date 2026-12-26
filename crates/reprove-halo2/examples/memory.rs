@@ -1,12 +1,12 @@
 //! Heap used by the job (SRS and proving key) and at the peak of a proof, with the SRS in
 //! memory and streamed from disk.
-//! Usage: `memory [merkle] [k ...]` (default 14 16).
+//! Usage: `memory [merkle | liabilities] [k ...]` (default 14 16).
 //!
 //! Counts live allocations, so it is not affected by key generation, freed pages or the file
 //! cache. Allocations under 1 KiB are left out: the prover makes very many short-lived ones,
 //! and counting them doubles its CPU time.
 
-use reprove_halo2::{Job, MerkleJob, ProvingJob, Workload};
+use reprove_halo2::{Job, LiabilitiesJob, MerkleJob, ProvingJob, Workload};
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     sync::atomic::{AtomicUsize, Ordering::Relaxed},
@@ -59,10 +59,14 @@ static ALLOCATOR: Counting = Counting;
 
 fn main() -> std::io::Result<()> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
-    let merkle = args.first().is_some_and(|a| a == "merkle");
-    if merkle {
-        args.remove(0);
-    }
+    let mut flag = |name: &str| {
+        let found = args.first().is_some_and(|a| a == name);
+        if found {
+            args.remove(0);
+        }
+        found
+    };
+    let (merkle, liabilities) = (flag("merkle"), flag("liabilities"));
     let mut ks: Vec<u32> = args
         .iter()
         .map(|a| a.parse().expect("k must be an integer"))
@@ -74,6 +78,8 @@ fn main() -> std::io::Result<()> {
     for k in ks {
         if merkle {
             measure(k, MerkleJob::new(k, [42; 32]))?;
+        } else if liabilities {
+            measure(k, LiabilitiesJob::new(k, [42; 32]))?;
         } else {
             measure(k, Job::new(k, [42; 32]))?;
         }

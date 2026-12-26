@@ -93,7 +93,9 @@ commitment instead of at phase boundaries.
 
 ## Tests (k = 8)
 
-E1 and E2 were also run on the Merkle circuit at k = 11, with the same result.
+E1 and E2 were also run on the Merkle circuit at k = 11 and on a proof of liabilities (hashing combined
+with a lookup) at k = 9, with the same result. The times below do not include that third circuit; it has
+not been timed on an idle machine yet.
 
 | Experiment | What was tried | Result |
 |---|---|---|

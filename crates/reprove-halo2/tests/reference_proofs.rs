@@ -4,7 +4,9 @@
 //! A mismatch on every platform means the proof itself changed. Update a hash only if that is
 //! intended; changing how blinding is derived also needs a new `reprove_rand::SCHEME_VERSION`.
 
-use reprove_halo2::{merkle::MIN_K, proof_hash, Job, MerkleJob, ProvingJob, Workload};
+use reprove_halo2::{
+    liabilities, merkle, proof_hash, Job, LiabilitiesJob, MerkleJob, ProvingJob, Workload,
+};
 
 const SEED: [u8; 32] = [42; 32];
 
@@ -25,7 +27,15 @@ fn all_arguments_circuit() {
 #[test]
 fn merkle_circuit() {
     check(
-        MerkleJob::new(MIN_K, SEED),
+        MerkleJob::new(merkle::MIN_K, SEED),
         "3f17e540582ab55b3455975fb96d13160ae472779bd43754dd2c91160cad14c2",
+    );
+}
+
+#[test]
+fn liabilities_circuit() {
+    check(
+        LiabilitiesJob::new(liabilities::MIN_K, SEED),
+        "cc4c64e54cf201811f6b5cd7764b610a2429d3e4c9f7151f06f7ede6b80a8076",
     );
 }

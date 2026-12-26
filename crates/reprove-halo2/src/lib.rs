@@ -2,6 +2,7 @@
 //!
 //! The rest is the experiment harness: test circuits, a fixed SRS and a chosen thread count.
 
+pub mod liabilities;
 pub mod merkle;
 pub mod poseidon;
 pub mod prover;
@@ -186,6 +187,8 @@ pub struct ProvingJob<C> {
 pub type Job = ProvingJob<AllArguments>;
 /// A job for batched Merkle membership.
 pub type MerkleJob = ProvingJob<merkle::MerkleBatch>;
+/// A job for a proof of liabilities.
+pub type LiabilitiesJob = ProvingJob<liabilities::Liabilities>;
 
 impl<C: Workload> ProvingJob<C> {
     /// One circuit. The SRS secret is derived from a constant: test use only.
