@@ -18,15 +18,15 @@ The proofs were verified with the fork's unmodified verifier code. The `e1_threa
 The new hashes equal none of the stock hashes, and are not expected to: the same seed goes through a
 different derivation.
 
-**x86-64 (E4):** CI checks the pinned proof hash of two circuits (k = 8 and 11) on Linux x86-64 and
-ARM64. For both circuits, the job is also interrupted after every save on one architecture and
+**x86-64 (E4):** CI checks the pinned proof hash of three circuits (k = 8, 9 and 11) on Linux x86-64
+and ARM64. For those at k = 8 and 11, the job is also interrupted after every save on one architecture and
 continued on the other, in both directions; each time the result must equal that machine's own
 uninterrupted proof. At k = 16 a Merkle job is handed over once, in the middle of the quotient, and
 the result is compared with a pinned proof produced on an Apple M1.
 
 **Not shown in this document:** k > 12, and cost. For streaming (E3) and cost see
 [resume.md](resume.md). The Merkle membership circuit was tried only at k = 11, with 1, 2, 3 and 8
-threads (always the same proof). A proof for several circuits was tried only at k = 8, with 2
+threads (always the same proof), and the proof of liabilities only at k = 9, with 1, 3 and 8. A proof for several circuits was tried only at k = 8, with 2
 circuits and 1 or 8 threads. Times were not measured under controlled conditions.
 
 ```bash

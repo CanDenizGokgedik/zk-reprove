@@ -36,6 +36,16 @@ SRS in memory:
 | 16 | 163.3 MB | 96.1 MB | -41% |
 | 18 | 652.5 MB | 384.0 MB | -41% |
 
+## Proof of liabilities
+
+A circuit with five advice columns and a lookup (`liabilities.rs`). It was added after the change below,
+so there is no "before":
+
+| k | Ready | Peak, SRS in memory | Peak, SRS read from disk |
+|---|---|---|---|
+| 14 | 19.0 MB | 43.8 MB | 42.0 MB |
+| 16 | 75.7 MB | 174.8 MB | 166.7 MB |
+
 ## What changed
 
 In the "before" version, the proving key stored the values of the fixed columns, the permutation

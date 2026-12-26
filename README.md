@@ -137,7 +137,7 @@ cargo run --release -p reprove-halo2 --bin resume -- \
 | `crates/reprove-rand` | Job key and position-indexed randomness |
 | `crates/reprove-checkpoint` | Checkpoint format, encrypted cache and atomic writes |
 | `crates/reprove-seed` | Seed files and the `reprove-seed` command |
-| `crates/reprove-halo2` | Library interface, resumable MSM engine, test and Merkle circuits, experiments |
+| `crates/reprove-halo2` | Library interface, resumable MSM engine, test circuits, experiments |
 | `halo2` | PSE halo2 with snark-stream's streaming changes, plus the patch below |
 | `halo2-stream` | Streaming support from snark-stream, with checksums added |
 | `scripts` | Kill-and-resume check at a larger size, power loss check |
@@ -168,10 +168,11 @@ please open an issue with what you find.
 - [x] Position-indexed derivation for every blinding site
 - [x] Checkpoints and resume that skip finished commitments
 - [x] Encrypted cache for the quotient
-- [x] A realistic circuit: Poseidon Merkle membership
+- [x] Realistic circuits: Poseidon Merkle membership, and a proof of liabilities (secret balances behind a
+  public commitment add up to a public total, and none is negative)
 - [x] Resume in the middle of the quotient
 - [x] Resume with the SRS streamed from disk, and across in-memory and streaming modes
-- [x] Same proof on x86-64 and ARM64, checked in CI on two small circuits
+- [x] Same proof on x86-64 and ARM64, checked in CI on three small circuits
 - [x] Resume on the other architecture, from every save, in both directions (checked in CI)
 - [x] Seed files: creation, access checks, passphrase-protected copies ([docs/seed.md](docs/seed.md))
 - [x] TLA+ model of the checkpoint state machine ([docs/model.md](docs/model.md))

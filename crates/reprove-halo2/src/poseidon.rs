@@ -1,6 +1,8 @@
 //! Poseidon over BN254 with circomlib's two-input parameters: width 3, x^5, 8 full and
 //! 57 partial rounds. Constants come from the reference Grain LFSR.
 
+pub mod chip;
+
 use halo2curves::{
     bn256::Fr,
     ff::{Field, PrimeField},

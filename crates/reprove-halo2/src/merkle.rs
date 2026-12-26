@@ -4,14 +4,17 @@
 //! `N` is as many memberships as fit in `2^k` rows.
 
 use crate::{
-    poseidon::{self, is_full, PARAMS, ROUNDS, WIDTH},
+    poseidon::{
+        self,
+        chip::{self, HASH_ROWS},
+        WIDTH,
+    },
     Workload,
 };
 use halo2_proofs::{
-    circuit::{AssignedCell, Layouter, Region, SimpleFloorPlanner, Value},
+    circuit::{Layouter, SimpleFloorPlanner, Value},
     plonk::{
-        Advice, Circuit, Column, ConstraintSystem, ErrorFront, Expression, Fixed, Instance,
-        Selector,
+        Advice, Circuit, Column, ConstraintSystem, ErrorFront, Expression, Instance, Selector,
     },
     poly::Rotation,
 };
@@ -24,8 +27,6 @@ pub const DEPTH: usize = 20;
 /// Smallest supported `k`: one membership needs 1406 rows.
 pub const MIN_K: u32 = 11;
 
-/// One row per round, plus the output.
-const HASH_ROWS: usize = ROUNDS + 1;
 /// A level is a row that orders the children, then their hash.
 const MEMBERSHIP_ROWS: usize = HASH_ROWS + DEPTH * (1 + HASH_ROWS);
 /// Room for the blinding rows.
@@ -33,11 +34,8 @@ const RESERVED_ROWS: usize = 16;
 
 #[derive(Clone, Debug)]
 pub struct Config {
-    state: [Column<Advice>; WIDTH],
-    round_constants: [Column<Fixed>; WIDTH],
+    poseidon: chip::Config,
     root: Column<Instance>,
-    q_full: Selector,
-    q_partial: Selector,
     q_leaf: Selector,
     q_level: Selector,
 }
@@ -132,48 +130,6 @@ impl MerkleBatch {
             Value::unknown()
         }
     }
-
-    /// Hashes the state whose first row is `offset`; returns the digest cell and its value.
-    /// The caller constrains the first row.
-    fn hash(
-        &self,
-        cfg: &Config,
-        region: &mut Region<'_, Fr>,
-        offset: usize,
-        left: Fr,
-        right: Fr,
-    ) -> Result<(AssignedCell<Fr, Fr>, Fr), ErrorFront> {
-        let mut state = [Fr::ZERO, left, right];
-        for r in 0..ROUNDS {
-            let row = offset + r;
-            let selector = if is_full(r) {
-                cfg.q_full
-            } else {
-                cfg.q_partial
-            };
-            selector.enable(region, row)?;
-            #[allow(clippy::needless_range_loop)] // indexes the columns too
-            for i in 0..WIDTH {
-                region.assign_advice(|| "state", cfg.state[i], row, || self.value(state[i]))?;
-                let constant = PARAMS.round_constants[r][i];
-                region.assign_fixed(
-                    || "rc",
-                    cfg.round_constants[i],
-                    row,
-                    || Value::known(constant),
-                )?;
-            }
-            state = poseidon::round(r, state);
-        }
-        let row = offset + ROUNDS;
-        #[allow(clippy::needless_range_loop)] // indexes the columns too
-        for i in 1..WIDTH {
-            region.assign_advice(|| "state", cfg.state[i], row, || self.value(state[i]))?;
-        }
-        let digest =
-            region.assign_advice(|| "digest", cfg.state[0], row, || self.value(state[0]))?;
-        Ok((digest, state[0]))
-    }
 }
 
 impl Circuit<Fr> for MerkleBatch {
@@ -188,44 +144,13 @@ impl Circuit<Fr> for MerkleBatch {
     }
 
     fn configure(meta: &mut ConstraintSystem<Fr>) -> Config {
-        let state = [(); WIDTH].map(|_| meta.advice_column());
-        let round_constants = [(); WIDTH].map(|_| meta.fixed_column());
+        let poseidon = chip::Config::new(meta);
+        let state = poseidon.state;
         let root = meta.instance_column();
         meta.enable_equality(state[0]);
         meta.enable_equality(root);
-        let [q_full, q_partial, q_leaf, q_level] = [(); 4].map(|_| meta.selector());
+        let [q_leaf, q_level] = [(); 2].map(|_| meta.selector());
 
-        for (q, name, sboxes) in [
-            (q_full, "full round", WIDTH),
-            (q_partial, "partial round", 1),
-        ] {
-            meta.create_gate(name, |meta| {
-                let q = meta.query_selector(q);
-                let mut i = 0;
-                let after_sbox = state.map(|column| {
-                    let x = meta.query_advice(column, Rotation::cur())
-                        + meta.query_fixed(round_constants[i], Rotation::cur());
-                    i += 1;
-                    if i <= sboxes {
-                        let x2 = x.clone() * x.clone();
-                        x2.clone() * x2 * x
-                    } else {
-                        x
-                    }
-                });
-                let next = state.map(|column| meta.query_advice(column, Rotation::next()));
-                next.into_iter()
-                    .zip(PARAMS.mds)
-                    .map(|(next, row)| {
-                        let mixed = row
-                            .into_iter()
-                            .zip(after_sbox.clone())
-                            .fold(Expression::Constant(Fr::ZERO), |acc, (m, x)| acc + x * m);
-                        q.clone() * (next - mixed)
-                    })
-                    .collect::<Vec<_>>()
-            });
-        }
         meta.create_gate("leaf hashes (secret, 0)", |meta| {
             let q = meta.query_selector(q_leaf);
             let [capacity, _, right] = state.map(|c| meta.query_advice(c, Rotation::cur()));
@@ -246,38 +171,41 @@ impl Circuit<Fr> for MerkleBatch {
         });
 
         Config {
-            state,
-            round_constants,
+            poseidon,
             root,
-            q_full,
-            q_partial,
             q_leaf,
             q_level,
         }
     }
 
     fn synthesize(&self, cfg: Config, mut layouter: impl Layouter<Fr>) -> Result<(), ErrorFront> {
+        let state: [Column<Advice>; WIDTH] = cfg.poseidon.state;
         for member in &self.members {
             let root = layouter.assign_region(
                 || "membership",
                 |mut region| {
                     cfg.q_leaf.enable(&mut region, 0)?;
                     let (mut cell, mut node) =
-                        self.hash(&cfg, &mut region, 0, member.secret, Fr::ZERO)?;
+                        cfg.poseidon
+                            .hash(&mut region, 0, [member.secret, Fr::ZERO], |v| self.value(v))?;
                     for (level, &(sibling, bit)) in member.path.iter().enumerate() {
                         let row = HASH_ROWS + level * (1 + HASH_ROWS);
                         cfg.q_level.enable(&mut region, row)?;
-                        cell.copy_advice(|| "node", &mut region, cfg.state[0], row)?;
+                        cell.copy_advice(|| "node", &mut region, state[0], row)?;
                         region.assign_advice(
                             || "sibling",
-                            cfg.state[1],
+                            state[1],
                             row,
                             || self.value(sibling),
                         )?;
-                        region.assign_advice(|| "bit", cfg.state[2], row, || self.value(bit))?;
+                        region.assign_advice(|| "bit", state[2], row, || self.value(bit))?;
                         let swap = bit * (sibling - node);
-                        (cell, node) =
-                            self.hash(&cfg, &mut region, row + 1, node + swap, sibling - swap)?;
+                        (cell, node) = cfg.poseidon.hash(
+                            &mut region,
+                            row + 1,
+                            [node + swap, sibling - swap],
+                            |v| self.value(v),
+                        )?;
                     }
                     Ok(cell)
                 },
